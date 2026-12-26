@@ -1,0 +1,65 @@
+# Net Mounts: saved SMB, SFTP and NFS connections for Noctalia v5.
+# The service runs bin/mountsctl (Rust, source in helper/) and publishes what it
+# learns; the panel, the bar widget and the launcher provider only show that state
+# and send commands.
+
+id = "jgarza/netmounts"
+name = "Net Mounts"
+version = "1.0.0"
+plugin_api = 55
+author = "jgarza"
+license = "MIT"
+icon = "server-2"
+description = "Manage network mounts (SMB, SFTP, NFS): one-click mount, mount at login, passwords in the keyring."
+dependencies = ["gio", "secret-tool", "xdg-open"]
+tags = ["bar", "panel", "launcher", "service", "network", "system", "utility"]
+
+[[setting]]
+key = "poll_interval"
+type = "int"
+label_key = "settings.poll_interval.label"
+description_key = "settings.poll_interval.description"
+default = 15
+min = 5
+max = 300
+step = 5
+
+[[service]]
+id = "service"
+entry = "service.luau"
+
+[[widget]]
+id = "widget"
+entry = "widget.luau"
+
+  [[widget.setting]]
+  key = "show_count"
+  type = "bool"
+  label_key = "settings.show_count.label"
+  description_key = "settings.show_count.description"
+  default = true
+
+  [[widget.setting]]
+  key = "hide_when_empty"
+  type = "bool"
+  label_key = "settings.hide_when_empty.label"
+  description_key = "settings.hide_when_empty.description"
+  default = false
+
+[[panel]]
+id = "panel"
+entry = "panel.luau"
+width = 780
+height = 640
+placement = "floating"
+position = "center"
+dismiss_on_outside_click = false
+capture_keys = ["n", "l", "r", "q", "ctrl+f"]
+
+[[launcher_provider]]
+id = "launcher"
+entry = "launcher.luau"
+prefix = "mnt"
+glyph = "server-2"
+include_in_global_search = true
+debounce_ms = 0
