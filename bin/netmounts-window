@@ -297,7 +297,7 @@ class LogPage(Adw.NavigationPage):
         self.box.add_css_class("boxed-list")
         header = Adw.HeaderBar()
         header.pack_end(plain_button("Clear", clicked=self.clear))
-        header.pack_end(plain_button("Open file", clicked=lambda: win.open_uri(GLib.filename_to_uri(self.path)) if self.path else None))
+        header.pack_end(plain_button("Open file", clicked=lambda: win.open_path(self.path) if self.path else None))
         view = Adw.ToolbarView(content=Gtk.ScrolledWindow(child=self.box, hscrollbar_policy=Gtk.PolicyType.NEVER))
         view.add_top_bar(header)
         view.add_top_bar(self.search)
@@ -433,13 +433,18 @@ class Window(Adw.ApplicationWindow):
         page = self.page()
         (page.search if isinstance(page, LogPage) else self.search).grab_focus()
 
-    def open_uri(self, uri):
-        def done(launcher, result):
+    def open_path(self, target):
+        """Open a path or address with xdg-open. Gtk.UriLauncher goes through the desktop
+        portal, which fails for folders on some setups."""
+        def done(proc, result):
             try:
-                launcher.launch_finish(result)
-            except GLib.Error as e:
-                self.toast(f"Can't open it: {e.message}")
-        Gtk.UriLauncher.new(uri).launch(self, None, done)
+                proc.wait_check_finish(result)
+            except GLib.Error:
+                self.toast(f"Your file manager couldn't open {target}")
+        try:
+            Gio.Subprocess.new(["xdg-open", target], Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE).wait_check_async(None, done)
+        except GLib.Error:
+            self.toast("xdg-open is missing. Install xdg-utils.")
 
     def open_log(self):
         self.nav.push(LogPage(self))
@@ -604,8 +609,7 @@ class Window(Adw.ApplicationWindow):
     # ── Actions ──────────────────────────────────────────────────────────────
 
     def open_mount(self, c):
-        path = c["mountpoint"] or c["location"]
-        self.open_uri(GLib.filename_to_uri(path) if path else c["uri"])
+        self.open_path(c["mountpoint"] or c["location"] or c["uri"])
 
     def run(self, c, verb, finished=None):
         """`finished(ok)` replaces the toast, for callers that report on their own."""
