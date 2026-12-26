@@ -35,6 +35,7 @@ BACKENDS = [("gio", "gio (file manager)"), ("sshfs", "sshfs (real folder)")]
 CSS = """
 .nm-mounted { color: @accent_color; }
 .nm-failed { color: @error_color; }
+.nm-login:checked { color: @accent_color; }
 .nm-log { font-family: monospace; }
 """
 
@@ -344,6 +345,7 @@ class Window(Adw.ApplicationWindow):
         self.connections, self.busy, self.errors, self.force = [], {}, {}, set()
         self.deps, self.list_error, self.loaded, self.drawn = {}, "", False, None
         self.listing = self.list_again = False
+        self.narrow, self.row_actions = False, []  # [(buttons, menu)] of the rows on screen
 
         self.search = Gtk.SearchEntry(placeholder_text="Search name, host, user, path, state", hexpand=True)
         self.search.connect("search-changed", lambda *_: self.draw())
@@ -364,7 +366,7 @@ class Window(Adw.ApplicationWindow):
         # The search box, with the everyday actions next to it. In a narrow tile they are icons only.
         tools = Gtk.Box(spacing=6, margin_start=12, margin_end=12, margin_bottom=6)
         tools.append(self.search)
-        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 760sp"))
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 860sp"))
         for text, icon, action, tooltip in (
             ("New", "list-add-symbolic", "new", "New connection (Ctrl+N)"),
             ("Mount all", "folder-remote-symbolic", "mount-all", "Mount all"),
@@ -379,6 +381,9 @@ class Window(Adw.ApplicationWindow):
             if text:
                 narrow.add_setter(content, "label", "")
             tools.append(button)
+        # Rows show all their actions when there is room, and a menu when there isn't.
+        narrow.connect("apply", lambda *_: self.set_narrow(True))
+        narrow.connect("unapply", lambda *_: self.set_narrow(False))
         self.add_breakpoint(narrow)
         view = Adw.ToolbarView(content=self.stack)
         view.add_top_bar(header)
@@ -415,6 +420,12 @@ class Window(Adw.ApplicationWindow):
 
     def on_list(self):
         return self.page() is self.home
+
+    def set_narrow(self, narrow):
+        self.narrow = narrow
+        for wide, menu in self.row_actions:
+            wide.set_visible(not narrow)
+            menu.set_visible(narrow)
 
     def show_list(self):
         self.nav.pop_to_page(self.home)
@@ -566,6 +577,7 @@ class Window(Adw.ApplicationWindow):
         self.lookup_action("unmount-all").set_enabled(mounted > 0)
         self.stack.set_visible_child_name("empty" if self.loaded and not self.connections else "list")
         self.box.remove_all()
+        self.row_actions = []
         for c in shown:
             self.box.append(self.row(c))
         if self.connections and not shown:
@@ -590,7 +602,7 @@ class Window(Adw.ApplicationWindow):
         verb = "remount" if c["stale"] else "unmount" if c["mounted"] else "mount"
         buttons.append(plain_button(verb.capitalize(), css=() if verb == "unmount" else ("suggested-action",),
                                     clicked=lambda: self.run(c, verb)))
-        buttons.append(self.row_menu(c))
+        self.add_row_actions(c, buttons)
         buttons.set_sensitive(not busy)
         line = Gtk.Box(spacing=12, margin_start=14, margin_end=10, margin_top=10, margin_bottom=10)
         line.append(Adw.Spinner() if busy else Gtk.Image(icon_name="folder-remote-symbolic", css_classes=[css]))
@@ -598,27 +610,38 @@ class Window(Adw.ApplicationWindow):
         line.append(buttons)
         return Gtk.ListBoxRow(child=line, activatable=False, focusable=False)
 
-    def row_menu(self, c):
+    def add_row_actions(self, c, buttons):
+        """The less used actions, twice: as buttons and as a menu. set_narrow() shows one of them."""
         group = Gio.SimpleActionGroup()
-        menu = Gio.Menu()
+        menu, wide = Gio.Menu(), Gtk.Box(spacing=6)
 
-        def add(text, name, call, state=None):
+        def add(text, name, icon, call, state=None):
             action = Gio.SimpleAction.new(name, None) if state is None else \
                 Gio.SimpleAction.new_stateful(name, None, GLib.Variant("b", state))
             action.connect("activate", lambda *_: call())
             group.add_action(action)
             menu.append(text, "row." + name)
+            if state is None:
+                button = Gtk.Button(icon_name=icon, tooltip_text=text)
+            else:
+                button = Gtk.ToggleButton(label=text, css_classes=["nm-login"])  # pressed while it is on
+            button.set_action_name("row." + name)
+            wide.append(button)
 
-        add("Mount at login", "login", lambda: ctl(
+        add("Mount at login", "login", None, lambda: ctl(
             ["autostart", "disable" if c["autostart"] else "enable", c["id"]],
             lambda r: (r.get("error") and self.toast(r["error"]), self.after_change())), c["autostart"])
-        add("Edit", "edit", lambda: self.open_form(c))
-        add("Duplicate", "duplicate", lambda: self.open_form(c, True))
-        add("Delete", "delete", lambda: self.ask(
+        add("Edit", "edit", "document-edit-symbolic", lambda: self.open_form(c))
+        add("Duplicate", "duplicate", "edit-copy-symbolic", lambda: self.open_form(c, True))
+        add("Delete", "delete", "user-trash-symbolic", lambda: self.ask(
             f"Delete {c['name']}?", "It is unmounted, and its stored password is removed.", "Delete", lambda: self.delete(c)))
-        button = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=menu, valign=Gtk.Align.CENTER, tooltip_text="More")
-        button.insert_action_group("row", group)
-        return button
+        more = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=menu, tooltip_text="More")
+        buttons.insert_action_group("row", group)
+        buttons.append(wide)
+        buttons.append(more)
+        wide.set_visible(not self.narrow)
+        more.set_visible(self.narrow)
+        self.row_actions.append((wide, more))
 
     # ── Actions ──────────────────────────────────────────────────────────────
 
