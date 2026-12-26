@@ -36,6 +36,8 @@ CSS = """
 .nm-mounted { color: @accent_color; }
 .nm-failed { color: @error_color; }
 .nm-login:checked { color: @accent_color; }
+.nm-why { padding: 0 6px; min-height: 0; margin-left: -6px; color: @accent_color; }
+.nm-print { font-family: monospace; }
 .nm-log { font-family: monospace; }
 """
 
@@ -75,6 +77,29 @@ def ctl(args, done, body=None, timeout=0):
 
 def no_login(f):
     return f["protocol"] == "nfs" or (f["protocol"] == "smb" and f["guest"])
+
+
+def login_problem(f):
+    """First thing that keeps us from logging in to look around, or ""."""
+    return form_problem({**f, "name": "x", "path": "x" if f["protocol"] == "smb" else "/"})
+
+
+def failure_text(r):
+    """What went wrong, what was checked, and what to do about it."""
+    steps = [("✓ " if s["status"] == "ok" else "! " if s["status"] == "warn" else "✗ ") + s["text"] for s in r.get("steps") or []]
+    first = r.get("error") or r.get("message") or r.get("problem") or ""
+    return "\n".join(filter(None, (first[:1].upper() + first[1:], *steps, r.get("fix"))))
+
+
+def copyable(text, **props):
+    """A label whose text can be selected, but isn't when a dialog gives it the focus."""
+    label = Gtk.Label(label=text, wrap=True, selectable=True, **props)
+    label.connect("map", lambda *_: GLib.idle_add(lambda: label.select_region(0, 0)))
+    return label
+
+
+def names_text(names):
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
 
 
 def form_problem(f):
@@ -175,13 +200,18 @@ class FormPage(Adw.NavigationPage):
         self.domain = entry("Domain or workgroup (optional)", c.get("domain"))
         self.password = entry("Password", "", Adw.PasswordEntryRow)
         self.clear = switch("Remove the stored password", False)
+        self.browse = plain_button("Browse…", tooltip="See the folders on the server", css=("flat",), clicked=self.open_browser)
+        self.path.add_suffix(self.browse)
+        self.key = Adw.ActionRow(title="Use an SSH key instead", subtitle="No password needed, also when mounting at login")
+        self.key_button = plain_button("Set up…", clicked=self.ask_key)
+        self.key.add_suffix(self.key_button)
         self.backend = combo("Mount with", BACKENDS, c.get("backend", "gio"))
         self.autostart = switch("Mount at login", c.get("autostart") and not duplicate)
 
         page = Adw.PreferencesPage()
         for title, rows in (
             ("Server", (self.name, self.protocol, self.host, self.port, self.path)),
-            ("Login", (self.guest, self.user, self.domain, self.password, self.clear)),
+            ("Login", (self.guest, self.user, self.domain, self.password, self.clear, self.key)),
             ("Mounting", (self.backend, self.autostart)),
         ):
             group = Adw.PreferencesGroup(title=title)
@@ -236,6 +266,9 @@ class FormPage(Adw.NavigationPage):
                                 else "Password (SSH keys need none)" if f["protocol"] == "sftp" else "Password")
         self.clear.set_visible(login and self.has_password)
         self.backend.set_visible(f["protocol"] == "sftp")
+        self.key.set_visible(f["protocol"] == "sftp")
+        self.login.set_description("Logging in as root lets a mistake here change or delete anything on the server. A regular user is safer."
+                                   if f["protocol"] == "sftp" and f["user"].strip() == "root" else None)
         self.say(form_problem(f), "dim-label")
 
     def say(self, text, css):
@@ -247,6 +280,47 @@ class FormPage(Adw.NavigationPage):
         ready = not form_problem(self.values()) and not getattr(self, "busy", False)
         self.save_button.set_sensitive(ready)
         self.test_button.set_sensitive(ready)
+        can_log_in = not login_problem(self.values()) and not getattr(self, "busy", False)
+        self.browse.set_sensitive(can_log_in)
+        self.key_button.set_sensitive(can_log_in)
+
+    def failed(self, r, again):
+        """Show why something didn't work. A server that is only new can be trusted right here."""
+        self.say(failure_text(r), "nm-failed")
+        if r.get("host_key"):
+            self.win.ask_trust(r["host_key"], again)
+
+    def open_browser(self):
+        f = self.values()
+        body = form_body(f)
+
+        def use(path):
+            self.path.set_text(path)
+            self.win.nav.pop_to_page(self)
+        self.win.nav.push(BrowsePage(self.win, body, f["path"].strip(), use=use, add=not self.id))
+
+    def ask_key(self):
+        f = self.values()
+        who = f"{f['user'].strip()} on {f['host'].strip()}" if f["user"].strip() else f["host"].strip()
+        self.win.ask("Set up an SSH key?",
+                     f"Net Mounts logs in once with the password and adds this computer's key for {who}. After that no password is needed, "
+                     "so the saved one is removed from your keyring.\n\nAnyone who can use your account on this computer can then log in there too.",
+                     "Set up", self.setup_key, Adw.ResponseAppearance.SUGGESTED)
+
+    def setup_key(self):
+        def done(r, _current):
+            if not r.get("ok"):
+                self.failed(r, self.setup_key)
+                return
+            self.password.set_text("")
+            self.clear.set_active(False)
+            self.has_password, self.copy_from = False, ""
+            self.base.update(password="", clear_password=False, has_password=False, copy_from="")
+            self.changed()
+            also = [n for n in r.get("updated", []) if n != self.base["name"]]
+            self.say("The key works. This server no longer needs a password." + (f" That also goes for {names_text(also)}." if also else ""), "nm-mounted")
+            self.win.after_change()
+        self.run("setup-key", "Setting up the key…", done)
 
     def run(self, verb, text, done):
         self.busy = True
@@ -266,7 +340,7 @@ class FormPage(Adw.NavigationPage):
             elif r.get("ok"):
                 self.say(r.get("message", "Connected."), "nm-mounted")
             else:
-                self.say("\n".join(filter(None, (r.get("error") or r.get("message"), r.get("fix")))), "nm-failed")
+                self.failed(r, self.test)
         self.run("test", "Testing…", done)
 
     def save(self):
@@ -285,6 +359,114 @@ class FormPage(Adw.NavigationPage):
             then()
             return
         self.win.ask("Discard changes?", "The changes to this connection are not saved.", "Discard", then)
+
+
+class BrowsePage(Adw.NavigationPage):
+    """The folders on a server. `use(path)` picks one for a form; `add` saves ticked ones as new connections."""
+
+    def __init__(self, win, body, start="", use=None, add=True):
+        super().__init__(title=f"Folders on {body['host'].strip()}")
+        self.win, self.body, self.use, self.can_add = win, body, use, add
+        self.path, self.ticked, self.seq = "", {}, 0
+        header = Adw.HeaderBar()
+        self.up = plain_button(icon="go-up-symbolic", tooltip="Up one folder", clicked=lambda: self.load(self.path.rstrip("/").rpartition("/")[0]))
+        self.where = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.START, css_classes=["heading"])
+        bar = Gtk.Box(spacing=10, margin_start=12, margin_end=12, margin_bottom=6)
+        bar.append(self.up)
+        bar.append(self.where)
+        self.box = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, valign=Gtk.Align.START,
+                               margin_start=12, margin_end=12, margin_top=6, margin_bottom=12, css_classes=["boxed-list"])
+        self.box.connect("row-activated", lambda _b, row: self.load(row.nm_path))
+        self.problem = Adw.StatusPage(icon_name="dialog-warning-symbolic", title="Can't show the folders")
+        self.problem.set_child(plain_button("Try again", css=("pill",), clicked=lambda: self.load(self.path)))
+        self.problem.get_child().set_halign(Gtk.Align.CENTER)
+        self.stack = Gtk.Stack()
+        self.stack.add_named(Adw.StatusPage(title="Looking…", child=Adw.Spinner(width_request=32, height_request=32)), "busy")
+        self.stack.add_named(Gtk.ScrolledWindow(child=self.box, hscrollbar_policy=Gtk.PolicyType.NEVER), "list")
+        self.stack.add_named(self.problem, "problem")
+        self.foot = Gtk.Box(spacing=8, margin_start=12, margin_end=12, margin_top=10, margin_bottom=10, halign=Gtk.Align.END)
+        self.use_button = plain_button("Use this folder", clicked=lambda: use(self.path))
+        self.add_button = plain_button("Add", css=("suggested-action",), clicked=self.add)
+        if use:
+            self.foot.append(self.use_button)
+        if add:
+            self.foot.append(self.add_button)
+        view = Adw.ToolbarView(content=self.stack)
+        view.add_top_bar(header)
+        view.add_top_bar(bar)
+        view.add_bottom_bar(self.foot)
+        self.set_child(view)
+        self.load(start)
+
+    def load(self, path):
+        self.seq += 1
+        seq, self.path = self.seq, path
+        self.where.set_label(path or "/")
+        self.up.set_sensitive(bool(path.strip("/")))
+        self.stack.set_visible_child_name("busy")
+        self.update()
+
+        def done(r):
+            if seq != self.seq:
+                return  # already looking somewhere else
+            if not r.get("ok"):
+                self.problem.set_description(GLib.markup_escape_text(failure_text(r)))
+                self.stack.set_visible_child_name("problem")
+                if r.get("host_key"):
+                    self.win.ask_trust(r["host_key"], lambda: self.load(path))
+                return
+            self.fill(r)
+        ctl(["browse"], done, {**self.body, "path": path})
+
+    def fill(self, r):
+        self.box.remove_all()
+        for f in r["folders"]:
+            row = Adw.ActionRow(title=f["name"], use_markup=False, activatable=self.body["protocol"] != "nfs")
+            row.nm_path = f["path"]
+            if f["saved_as"]:
+                row.set_subtitle(f"Already saved as {f['saved_as']}")
+            if self.can_add:
+                tick = Gtk.CheckButton(valign=Gtk.Align.CENTER, active=bool(f["saved_as"]) or f["path"] in self.ticked,
+                                       sensitive=not f["saved_as"], tooltip_text="Add this folder")
+                tick.connect("toggled", self.toggled, f["path"])
+                row.add_prefix(tick)
+            else:
+                row.add_prefix(Gtk.Image(icon_name="folder-symbolic"))
+            if self.body["protocol"] != "nfs":
+                row.add_suffix(Gtk.Image(icon_name="go-next-symbolic", css_classes=["dim-label"]))
+            self.box.append(row)
+        if not r["folders"]:
+            self.box.append(Adw.ActionRow(title="No folders in here"))
+        elif r.get("more"):
+            self.box.append(Adw.ActionRow(title="There are more folders than can be shown"))
+        self.stack.set_visible_child_name("list")
+        self.update()
+
+    def toggled(self, tick, path):
+        if tick.get_active():
+            self.ticked[path] = True
+        else:
+            self.ticked.pop(path, None)
+        self.update()
+
+    def update(self):
+        n = len(self.ticked)
+        self.add_button.set_label("Tick folders to add" if n == 0 else "Add 1 folder" if n == 1 else f"Add {n} folders")
+        self.add_button.set_sensitive(n > 0)
+        # An SMB server's top level only holds shares, and nfs exports are picked by ticking.
+        ready = self.stack.get_visible_child_name() == "list"
+        self.use_button.set_sensitive(ready and (self.body["protocol"] == "sftp" or bool(self.path.strip("/"))))
+
+    def add(self):
+        self.add_button.set_sensitive(False)
+
+        def done(r):
+            if r.get("error"):
+                self.win.toast(r["error"])
+                self.update()
+                return
+            self.win.added(r["added"])
+        ctl(["add"], done, {**self.body, "folders": list(self.ticked)})
 
 
 class LogPage(Adw.NavigationPage):
@@ -366,7 +548,7 @@ class Window(Adw.ApplicationWindow):
         # The search box, with the everyday actions next to it. In a narrow tile they are icons only.
         tools = Gtk.Box(spacing=6, margin_start=12, margin_end=12, margin_bottom=6)
         tools.append(self.search)
-        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 860sp"))
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 940sp"))
         for text, icon, action, tooltip in (
             ("New", "list-add-symbolic", "new", "New connection (Ctrl+N)"),
             ("Mount all", "folder-remote-symbolic", "mount-all", "Mount all"),
@@ -446,13 +628,65 @@ class Window(Adw.ApplicationWindow):
     def toast(self, text):
         self.toasts.add_toast(Adw.Toast(title=text, use_markup=False, timeout=5))
 
-    def ask(self, heading, body, verb, yes):
-        d = Adw.AlertDialog(heading=heading, body=body)
+    def ask(self, heading, body, verb, yes, look=Adw.ResponseAppearance.DESTRUCTIVE, extra=None):
+        d = Adw.AlertDialog(heading=heading, body=body, extra_child=extra)
         d.add_response("no", "Cancel")
         d.add_response("yes", verb)
-        d.set_response_appearance("yes", Adw.ResponseAppearance.DESTRUCTIVE)
+        d.set_response_appearance("yes", look)
         d.connect("response", lambda _d, r: yes() if r == "yes" else None)
         d.present(self)
+
+    def ask_trust(self, key, then):
+        """A server this computer has never met: show its fingerprint, as ssh would."""
+        def yes():
+            ctl(["trust"], lambda r: self.toast(r["error"]) if r.get("error") else then(), key)
+        print_ = copyable(f"{key['fingerprint']}\n({key['type']})", wrap_mode=Pango.WrapMode.CHAR,
+                          justify=Gtk.Justification.CENTER, css_classes=["nm-print"])
+        self.ask("Trust this server?",
+                 f"This computer has never connected to {key['host']}. On your own network that is normal the first time. "
+                 "To be certain it is the right server, compare this with what \"ssh-keygen -lf /etc/ssh/ssh_host_"
+                 f"{key['type'].lower()}_key.pub\" prints on the server itself:", "Trust", yes, Adw.ResponseAppearance.SUGGESTED, print_)
+
+    def explain(self, c):
+        """Check the way to the server step by step and show where it stops."""
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.append(Adw.Spinner(width_request=32, height_request=32, halign=Gtk.Align.CENTER))
+        d = Adw.AlertDialog(heading=f"Checking {c['name']}…", extra_child=box)
+        d.add_response("close", "Close")
+        open_ = {"yes": True}
+        d.connect("closed", lambda *_: open_.update(yes=False))
+        d.present(self)
+
+        def done(r):
+            if not open_["yes"]:
+                return
+            box.remove(box.get_first_child())
+            problem = r.get("error") or r.get("problem") or ""
+            d.set_heading(problem[:1].upper() + problem[1:] if problem else c["name"])
+            for s in r.get("steps") or []:
+                line = Gtk.Box(spacing=10)
+                icon, css = {"ok": ("object-select-symbolic", "nm-mounted"), "warn": ("dialog-warning-symbolic", "dim-label")}.get(
+                    s["status"], ("window-close-symbolic", "nm-failed"))
+                line.append(Gtk.Image(icon_name=icon, css_classes=[css], valign=Gtk.Align.START))
+                line.append(Gtk.Label(label=s["text"], xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, hexpand=True))
+                box.append(line)
+            if r.get("fix"):
+                box.append(copyable(r["fix"], xalign=0, wrap_mode=Pango.WrapMode.WORD_CHAR, margin_top=6))
+            now = r.get("connection") or c
+            if r.get("host_key"):
+                d.add_response("trust", "Trust this server…")
+                d.set_response_appearance("trust", Adw.ResponseAppearance.SUGGESTED)
+            elif not problem and not now["mounted"]:
+                d.add_response("mount", "Mount")
+                d.set_response_appearance("mount", Adw.ResponseAppearance.SUGGESTED)
+
+            def answer(_d, response):
+                if response == "trust":
+                    self.ask_trust(r["host_key"], lambda: self.run(c, "mount"))
+                elif response == "mount":
+                    self.run(c, "mount")
+            d.connect("response", answer)
+        ctl(["check", c["id"]], done, timeout=60)
 
     def focus_search(self):
         page = self.page()
@@ -461,15 +695,43 @@ class Window(Adw.ApplicationWindow):
     def open_path(self, target):
         """Open a path or address with xdg-open. Gtk.UriLauncher goes through the desktop
         portal, which fails for folders on some setups."""
+        self.spawn(["xdg-open", target], lambda: self.toast(f"Your file manager couldn't open {target}"),
+                   lambda: self.toast("xdg-open is missing. Install xdg-utils."))
+
+    def spawn(self, argv, failed, missing):
         def done(proc, result):
             try:
                 proc.wait_check_finish(result)
             except GLib.Error:
-                self.toast(f"Your file manager couldn't open {target}")
+                failed()
         try:
-            Gio.Subprocess.new(["xdg-open", target], Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE).wait_check_async(None, done)
+            Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE).wait_check_async(None, done)
         except GLib.Error:
-            self.toast("xdg-open is missing. Install xdg-utils.")
+            missing()
+
+    def open_ssh(self, c):
+        """A shell on the server, in the default terminal; without xdg-terminal-exec, in Noctalia's."""
+        def ask_noctalia():
+            no = lambda: self.toast("Couldn't open a terminal. Choose one in Noctalia's settings.")
+            self.spawn(["noctalia", "msg", "plugin", "jgarza/netmounts:service", "all", "ssh", c["id"]], no, no)
+        # Its exit status is the shell's own, so only "missing" means there was no terminal.
+        self.spawn(["xdg-terminal-exec", CTL, "ssh", c["id"]], lambda: None, ask_noctalia)
+
+    def add_folders(self, c):
+        """More folders from a server that is already saved, with the same login."""
+        body = {k: c[k] for k in ("protocol", "host", "port", "user", "domain", "guest", "backend", "autostart") if c.get(k)}
+        if c["has_password"]:
+            body["copyPasswordFrom"] = c["id"]
+        parent = (c["path"] or "").rstrip("/").rpartition("/")[0]
+        self.nav.push(BrowsePage(self, {"name": "", "path": "", "user": "", **body}, parent))
+
+    def added(self, new):
+        self.show_list()
+        self.after_change()
+        ids = {n["id"] for n in new}
+        toast = Adw.Toast(title=f"Added {names_text([n['name'] for n in new])}", use_markup=False, timeout=10, button_label="Mount now")
+        toast.connect("button-clicked", lambda *_: self.run_all(True, ids))
+        self.toasts.add_toast(toast)
 
     def open_log(self):
         self.nav.push(LogPage(self))
@@ -548,8 +810,10 @@ class Window(Adw.ApplicationWindow):
     def state_of(self, c):
         if c["id"] in self.busy:
             return self.busy[c["id"]], "dim-label"
+        if c["lost"]:
+            return "Connection lost" + (f": {c['waiting']}. Trying again…" if c["waiting"] else ""), "nm-failed"
         if c["stale"]:
-            return "Disconnected: the server stopped answering", "nm-failed"
+            return "Not answering. It may come back by itself, or use Remount.", "nm-failed"
         if c["mounted"]:
             return "Mounted" + (f" · {c['location']}" if c["location"] else ""), "nm-mounted"
         err = self.errors.get(c["id"]) or c["last_error"]
@@ -574,7 +838,7 @@ class Window(Adw.ApplicationWindow):
         mounted = sum(c["mounted"] for c in self.connections)
         self.title.set_subtitle(f"{mounted} of {len(self.connections)} mounted" if self.loaded else "")
         self.lookup_action("mount-all").set_enabled(mounted < len(self.connections))
-        self.lookup_action("unmount-all").set_enabled(mounted > 0)
+        self.lookup_action("unmount-all").set_enabled(mounted > 0 or any(c["lost"] for c in self.connections))
         self.stack.set_visible_child_name("empty" if self.loaded and not self.connections else "list")
         self.box.remove_all()
         self.row_actions = []
@@ -592,6 +856,10 @@ class Window(Adw.ApplicationWindow):
             for k in classes:
                 label.add_css_class(k)
             text.append(label)
+        if css == "nm-failed" and not busy:
+            text.append(Gtk.Button(label="Why?", halign=Gtk.Align.START, tooltip_text="Check the connection step by step",
+                                   css_classes=["flat", "caption", "nm-why"]))
+            text.get_last_child().connect("clicked", lambda *_: self.explain(c))
         buttons = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
         if c["id"] in self.force:
             buttons.append(plain_button("Force unmount", css=("destructive-action",), clicked=lambda: self.ask(
@@ -599,9 +867,11 @@ class Window(Adw.ApplicationWindow):
                 lambda: self.run(c, "force"))))
         if c["mounted"] and not c["stale"]:
             buttons.append(plain_button(icon="folder-open-symbolic", tooltip="Open", clicked=lambda: self.open_mount(c)))
+        if c["lost"]:
+            buttons.append(plain_button("Stop", tooltip="Stop trying to reconnect", clicked=lambda: self.run(c, "unmount")))
         verb = "remount" if c["stale"] else "unmount" if c["mounted"] else "mount"
         buttons.append(plain_button(verb.capitalize(), css=() if verb == "unmount" else ("suggested-action",),
-                                    clicked=lambda: self.run(c, verb)))
+                                    clicked=lambda: self.unmount(c) if verb == "unmount" else self.run(c, verb)))
         self.add_row_actions(c, buttons)
         buttons.set_sensitive(not busy)
         line = Gtk.Box(spacing=12, margin_start=14, margin_end=10, margin_top=10, margin_bottom=10)
@@ -621,20 +891,25 @@ class Window(Adw.ApplicationWindow):
             action.connect("activate", lambda *_: call())
             group.add_action(action)
             menu.append(text, "row." + name)
-            if state is None:
+            if icon == "":
+                button = Gtk.Button(label="SSH", tooltip_text=text)
+            elif state is None:
                 button = Gtk.Button(icon_name=icon, tooltip_text=text)
             else:
                 button = Gtk.ToggleButton(label=text, css_classes=["nm-login"])  # pressed while it is on
             button.set_action_name("row." + name)
             wide.append(button)
 
+        if c["protocol"] == "sftp":
+            add("Open a terminal on the server (SSH)", "ssh", "", lambda: self.open_ssh(c))
         add("Mount at login", "login", None, lambda: ctl(
             ["autostart", "disable" if c["autostart"] else "enable", c["id"]],
             lambda r: (r.get("error") and self.toast(r["error"]), self.after_change())), c["autostart"])
+        add("Add more folders from this server", "folders", "folder-new-symbolic", lambda: self.add_folders(c))
         add("Edit", "edit", "document-edit-symbolic", lambda: self.open_form(c))
         add("Duplicate", "duplicate", "edit-copy-symbolic", lambda: self.open_form(c, True))
         add("Delete", "delete", "user-trash-symbolic", lambda: self.ask(
-            f"Delete {c['name']}?", "It is unmounted, and its stored password is removed.", "Delete", lambda: self.delete(c)))
+            f"Delete {c['name']}?", self.delete_text(c), "Delete", lambda: self.delete(c)))
         more = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=menu, tooltip_text="More")
         buttons.insert_action_group("row", group)
         buttons.append(wide)
@@ -647,6 +922,21 @@ class Window(Adw.ApplicationWindow):
 
     def open_mount(self, c):
         self.open_path(c["mountpoint"] or c["location"] or c["uri"])
+
+    def delete_text(self, c):
+        text = "This removes the saved connection" + (" and its password" if c["has_password"] else "") + " from this computer. Files on the server are not deleted."
+        if c["shared_with"]:
+            return f"{text}\n\n{names_text(c['shared_with'])} on the same server stay{'s' if len(c['shared_with']) == 1 else ''} mounted."
+        return text + ("\n\nIt is mounted now and will be unmounted." if c["mounted"] else "")
+
+    def unmount(self, c):
+        others = c["shared_with"]
+        if not others:
+            self.run(c, "unmount")
+            return
+        self.ask(f"Unmount {c['name']}?", f"{names_text(others)} use{'s' if len(others) == 1 else ''} the same connection to {c['host']}, "
+                 f"so {'it is' if len(others) == 1 else 'they are'} unmounted too.", "Unmount all of them" if len(others) > 1 else "Unmount both",
+                 lambda: self.run(c, "unmount"))
 
     def run(self, c, verb, finished=None):
         """`finished(ok)` replaces the toast, for callers that report on their own."""
@@ -668,13 +958,16 @@ class Window(Adw.ApplicationWindow):
             if finished:
                 finished(not err)
             else:
-                self.toast(f"{c['name']}: {err}" if err else f"{c['name']} {'mounted' if verb in ('mount', 'remount') else 'unmounted'}")
+                mounted = verb in ("mount", "remount")
+                self.toast(f"{c['name']}: {err}" if err else f"{c['name']} mounted" if mounted
+                           else f"{c['name']}: stopped reconnecting" if c["lost"] else f"{names_text([c['name'], *c['shared_with']])} unmounted")
         ctl(["unmount", id_, "--force"] if verb == "force" else [verb, id_], done)
 
-    def run_all(self, mount):
+    def run_all(self, mount, only=None):
         """Hosts side by side, but one login at a time per host, or servers block the computer."""
         hosts, failed = {}, []
-        todo = [c for c in self.connections if c["mounted"] != mount and c["id"] not in self.busy]
+        todo = [c for c in self.connections if (not c["mounted"] if mount else c["mounted"] or c["lost"])
+                and c["id"] not in self.busy and (only is None or c["id"] in only)]
         left = {"n": len(todo)}
         for c in todo:
             hosts.setdefault(c["host"].lower(), []).append(c)

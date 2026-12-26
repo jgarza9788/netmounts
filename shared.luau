@@ -4,7 +4,8 @@
 -- State channel (all values are JSON):
 --   nm.snapshot  service -> entries: connections, busy, errors, force, deps, ...
 --   nm.cmd       entries -> service: { n, action, ... }
---   nm.event     service -> panel:   { n, kind = "toast" | "saved" | "test" | "log", ... }
+--   nm.event     service -> panel:   { n, kind = "toast" | "saved" | "test" | "log" | "check" |
+--                                      "browse" | "add" | "key" | "trust", ... }
 --   nm.panel     panel -> service:   "open" while the panel is showing
 
 local shared = {}
@@ -62,6 +63,12 @@ function shared.text(value)
     return type(value) == "string" and value ~= "" and value or nil
 end
 
+-- The connections that are unmounted together with this one, as text, or nil.
+function shared.others(c)
+    local names = c.shared_with or {}
+    return #names > 0 and table.concat(names, ", ") or nil
+end
+
 function shared.errorOf(snap, c)
     if c.mounted then
         return nil
@@ -74,8 +81,11 @@ function shared.stateOf(snap, c)
     local busy = snap.busy and snap.busy[c.id]
     if busy then
         return busy, "tertiary"
+    elseif c.lost then
+        local why = shared.text(c.waiting)
+        return "Connection lost" .. (why and `: {why}. Trying again…` or ""), "error"
     elseif c.stale then
-        return "Disconnected: the server stopped answering. Use Remount.", "error"
+        return "Not answering. It may come back by itself, or use Remount.", "error"
     elseif c.mounted then
         return "Mounted", "primary"
     end

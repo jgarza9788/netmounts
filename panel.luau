@@ -8,7 +8,7 @@ local MUTED = "on_surface_variant"
 
 local snap = nil
 local isOpen = false
-local view = "list" -- "list" | "form" | "log"
+local view = "list" -- "list" | "form" | "log" | "browse" | "check"
 local query = "" -- list search
 local logQuery = ""
 local log = { text = "", path = "" }
@@ -22,6 +22,10 @@ local formSerial = 0 -- part of the input keys: inputs only take `value` when cr
 local formToken = "" -- answers to Test and Save count only for the form that asked
 local testResult = nil
 local passwordDropped = false
+
+local browse = nil -- { body, path, ticked, folders, failure, token, use, add, back }
+local check = nil -- { id, name, reply }
+local trust = nil -- { key, again }: a new server whose fingerprint waits for a decision
 
 local render
 
@@ -97,7 +101,7 @@ local function openForm(f)
     formBase = fingerprint(f)
     formSerial += 1
     formToken = shared.nonce()
-    testResult = nil
+    testResult, trust = nil, nil
     passwordDropped = false
     armed = nil
     view = "form"
@@ -172,6 +176,13 @@ local function formProblem(f)
     return nil
 end
 
+-- The same, but only for what logging in needs.
+local function loginProblem(f)
+    local g = table.clone(f)
+    g.name, g.path = "x", f.protocol == "smb" and "x" or "/"
+    return formProblem(g)
+end
+
 local function formBody(f)
     local none = noLogin(f)
     local body = {
@@ -201,31 +212,78 @@ end
 -- The form goes to mountsctl through an owner-only file in the runtime directory, which
 -- lives in memory. Only its path is sent on, so a password is never in a command line,
 -- where any local user could read it, or in the shared state.
-local function submit(action)
-    local problem = formProblem(form)
-    if problem then
-        say(problem, true)
-        return
-    end
+local function sendBody(action, body)
     if snap and (snap.saving or snap.testing) then
-        return
+        return nil
     end
     local runtime = noctalia.getenv("XDG_RUNTIME_DIR")
     if runtime == nil or runtime == "" then
         say("XDG_RUNTIME_DIR is not set, so there is no safe place to pass the password.", true)
-        return
+        return nil
     end
     local file = `{runtime}/netmounts-req-{shared.nonce()}`
-    if not noctalia.writeFile(file, noctalia.json.encode(formBody(form))) then
+    if not noctalia.writeFile(file, noctalia.json.encode(body)) then
         say(`Can't write to {runtime}`, true)
+        return nil
+    end
+    local token = shared.nonce()
+    shared.send(action, { file = file, token = token })
+    return token
+end
+
+local function submit(action)
+    -- Only saving and testing need the whole form; a key needs just the login.
+    local problem = action == "key" and loginProblem(form) or action ~= "key" and formProblem(form)
+    if problem then
+        say(problem, true)
         return
     end
-    if action == "test" then
+    local token = sendBody(action, formBody(form))
+    if token then
         testResult = nil
+        formToken = token
+        render()
     end
-    formToken = shared.nonce()
-    shared.send(action, { file = file, token = formToken })
+end
+
+-- ── Looking at a server's folders ────────────────────────────────────────────
+
+local function parentOf(path)
+    return path:gsub("/+$", ""):match("^(.*)/[^/]*$") or ""
+end
+
+local function look(path)
+    browse.path, browse.folders, browse.failure, trust = path, nil, nil, nil
+    browse.body.path = path
+    browse.token = sendBody("browse", browse.body)
+    if browse.token == nil then
+        browse.failure = "Something else is still running. Try again in a moment."
+    end
     render()
+end
+
+local function openBrowser(body, path, options)
+    browse = { body = body, ticked = {}, use = options.use, add = options.add, back = options.back }
+    view = "browse"
+    look(path)
+end
+
+local function tickedPaths()
+    local list = {}
+    for path in browse.ticked do
+        table.insert(list, path)
+    end
+    table.sort(list)
+    return list
+end
+
+-- More folders from a server that is already saved, with the same login.
+local function browseSaved(c)
+    openBrowser({
+        name = "", protocol = c.protocol, host = c.host, port = c.port, user = c.user or "", domain = shared.text(c.domain),
+        guest = c.guest or nil, backend = c.backend, autostart = c.autostart == true,
+        copyPasswordFrom = c.has_password and c.id or nil,
+    }, parentOf(c.path or ""), { add = true, back = "list" })
 end
 
 local function setField(key, value)
@@ -233,7 +291,7 @@ local function setField(key, value)
     if key == "password" then
         passwordDropped = false
     end
-    testResult = nil
+    testResult, trust = nil, nil
     formToken = "" -- a running Test no longer matches what is on screen
     if key == "protocol" and value ~= "sftp" then
         form.backend = "gio"
@@ -352,15 +410,30 @@ local function connectionCard(c)
             end,
         }))
     end
+    if c.protocol == "sftp" then
+        table.insert(actions, button({ key = "ssh", glyph = "terminal-2", text = "SSH", tooltip = "Open a terminal on the server",
+            onClick = send("ssh") }))
+    end
+    if c.lost then
+        table.insert(actions, button({ key = "stop", text = "Stop", tooltip = "Stop trying to reconnect", enabled = not busy, onClick = send("unmount") }))
+    end
     if c.mounted and not c.stale then
         table.insert(actions, button({ key = "open", glyph = "folder-open", text = "Open", enabled = not busy, onClick = send("open") }))
     end
+    -- Connections to one server share a mount, so unmounting one takes the others along.
+    local others = c.mounted and not c.stale and shared.others(c) or nil
+    local asking = others ~= nil and isArmed("unmount" .. c.id)
     table.insert(actions, button({
         key = "toggle",
-        text = c.stale and "Remount" or (c.mounted and "Unmount" or "Mount"),
-        variant = c.mounted and not c.stale and "outline" or "primary",
+        text = asking and `Also unmount {others}?` or (c.stale and "Remount" or (c.mounted and "Unmount" or "Mount")),
+        variant = asking and "destructive" or (c.mounted and not c.stale and "outline" or "primary"),
         enabled = not busy,
-        onClick = send("toggle"),
+        tooltip = others and `{others} on the same server is unmounted too. Click twice.` or nil,
+        onClick = function()
+            if others == nil or confirm("unmount" .. c.id) then
+                shared.send("toggle", { id = c.id })
+            end
+        end,
     }))
 
     local deleting = isArmed("delete" .. c.id)
@@ -373,7 +446,17 @@ local function connectionCard(c)
             }),
             ui.row({ gap = 6, align = "center" }, actions),
         }),
-        label(text .. (c.mounted and where and `  ·  {where}` or ""), 12, color, { key = "state", maxLines = 3 }),
+        ui.row({ key = "staterow", gap = 8, align = "center" }, {
+            label(text .. (c.mounted and where and `  ·  {where}` or ""), 12, color, { key = "state", maxLines = 3, flexGrow = 1 }),
+            color == "error" and not busy and button({ key = "why", text = "Why?", variant = "ghost",
+                tooltip = "Check the connection step by step", onClick = function()
+                    check = { id = c.id, name = c.name }
+                    trust = nil
+                    view = "check"
+                    shared.send("check", { id = c.id })
+                    render()
+                end }) or nil,
+        }),
         ui.row({ key = "tools", gap = 6, align = "center" }, {
             ui.toggle({
                 key = "login",
@@ -384,6 +467,10 @@ local function connectionCard(c)
                 end,
             }),
             label("Mount at login", 12, MUTED, { flexGrow = 1 }),
+            button({ key = "folders", glyph = "folder-plus", variant = "ghost", tooltip = "Add more folders from this server",
+                enabled = not busy, onClick = function()
+                    browseSaved(c)
+                end }),
             button({ key = "edit", glyph = "pencil", variant = "ghost", tooltip = "Edit", enabled = not busy, onClick = function()
                 openForm(formFor(c))
             end }),
@@ -393,7 +480,7 @@ local function connectionCard(c)
             button({
                 key = "delete", glyph = "trash", text = deleting and "Delete?" or nil,
                 variant = deleting and "destructive" or "ghost", enabled = not busy,
-                tooltip = "Unmount it and delete it with its stored password. Click twice.",
+                tooltip = "Remove the saved connection and its password. Files on the server are not deleted. Click twice.",
                 onClick = function()
                     if confirm("delete" .. c.id) then
                         shared.send("delete", { id = c.id })
@@ -455,6 +542,159 @@ local function listView()
             render()
         end),
         ui.scroll({ key = "list", gap = 8, flexGrow = 1 }, cards),
+    }
+end
+
+local function failureText(r)
+    local lines = { shared.text(r.error) or shared.text(r.message) or "" }
+    for _, s in r.steps or {} do
+        table.insert(lines, (s.status == "ok" and "✓ " or (s.status == "warn" and "! " or "✗ ")) .. s.text)
+    end
+    if shared.text(r.fix) then
+        table.insert(lines, r.fix)
+    end
+    return table.concat(lines, "\n")
+end
+
+-- A server this computer has never met: show its fingerprint and let the user decide.
+local function trustBox()
+    if trust == nil then
+        return nil
+    end
+    local key = trust.key
+    return ui.column({ key = "trust", gap = 8, padding = 12, radius = 8, fill = "primary/0.14" }, {
+        label(`Trust {key.host}?`, 14, nil, { fontWeight = "bold" }),
+        label(`This computer has never connected to it. On your own network that is normal the first time. To be certain, compare this with what "ssh-keygen -lf /etc/ssh/ssh_host_{key.type:lower()}_key.pub" prints on the server:`, 12, nil, { maxLines = 5 }),
+        label(`{key.fingerprint} ({key.type})`, 12, "primary", { maxLines = 2 }),
+        ui.row({ key = "answer", gap = 8 }, {
+            button({ key = "yes", text = "Trust", variant = "primary", onClick = function()
+                trust.token = sendBody("trust", key)
+            end }),
+            button({ key = "no", text = "Cancel", onClick = function()
+                trust = nil
+                render()
+            end }),
+        }),
+    })
+end
+
+local function browseView()
+    local b = browse
+    local rows = {}
+    if b.failure then
+        table.insert(rows, ui.column({ key = "failure", gap = 10, padding = 12, radius = 8, fill = "error/0.14" }, {
+            label(b.failure, 12, nil, { maxLines = 12 }),
+            button({ key = "again", text = "Try again", onClick = function()
+                look(b.path)
+            end }),
+        }))
+    elseif b.folders == nil then
+        table.insert(rows, label("Looking…", 13, MUTED, { key = "busy" }))
+    elseif #b.folders == 0 then
+        table.insert(rows, label("No folders in here", 13, MUTED, { key = "none" }))
+    end
+    for i, f in b.folders or {} do
+        local saved = shared.text(f.saved_as)
+        table.insert(rows, ui.row({ key = "f" .. f.path, gap = 10, padding = 8, radius = 8, align = "center", fill = "surface_container/0.6" }, {
+            b.add and ui.toggle({
+                key = "t", checked = saved ~= nil or b.ticked[f.path] == true, enabled = saved == nil,
+                onChange = function(value)
+                    b.ticked[f.path] = (value == "true" or value == true) or nil
+                    render()
+                end,
+            }) or ui.glyph({ key = "g", name = "folder", size = 16, color = MUTED }),
+            label(f.name .. (saved and `  ·  already saved as {saved}` or ""), 13, nil, { flexGrow = 1, maxLines = 1 }),
+            b.body.protocol ~= "nfs" and button({ key = "in", glyph = "chevron-right", variant = "ghost", tooltip = "Look inside", onClick = function()
+                look(f.path)
+            end }) or nil,
+        }))
+    end
+    local picked = #tickedPaths()
+    local foot = { label("", 12, nil, { flexGrow = 1 }) }
+    if b.use then
+        table.insert(foot, button({ key = "use", text = "Use this folder", controlSize = "md",
+            enabled = b.folders ~= nil and (b.body.protocol == "sftp" or trim(b.path) ~= ""), onClick = function()
+                form.path = b.path
+                formSerial += 1
+                view = "form"
+                render()
+            end }))
+    end
+    if b.add then
+        table.insert(foot, button({ key = "add", controlSize = "md", variant = "primary",
+            text = picked == 0 and "Choose folders to add" or (picked == 1 and "Add 1 folder" or `Add {picked} folders`),
+            enabled = picked > 0 and not (snap and snap.saving), onClick = function()
+                b.body.folders = tickedPaths()
+                b.token = sendBody("add", b.body) or b.token
+                b.body.folders = nil
+            end }))
+    end
+    local children = {
+        ui.row({ key = "head", gap = 8, align = "center" }, {
+            button({ key = "back", glyph = "arrow-left", text = "Back", variant = "ghost", onClick = function()
+                view = b.back
+                trust = nil
+                render()
+            end }),
+            label(`Folders on {b.body.host}`, 16, nil, { fontWeight = "bold", flexGrow = 1, maxLines = 1 }),
+            closeButton(),
+        }),
+        ui.row({ key = "where", gap = 8, align = "center" }, {
+            button({ key = "up", glyph = "arrow-up", variant = "ghost", tooltip = "Up one folder", enabled = b.path:gsub("/", "") ~= "", onClick = function()
+                look(parentOf(b.path))
+            end }),
+            label(b.path ~= "" and b.path or "/", 13, "primary", { flexGrow = 1, maxLines = 1 }),
+        }),
+        ui.scroll({ key = "folders" .. b.path, gap = 6, flexGrow = 1 }, rows),
+        ui.row({ key = "foot", gap = 8, align = "center" }, foot),
+    }
+    if trust then
+        table.insert(children, 3, trustBox())
+    end
+    return children
+end
+
+local function checkView()
+    local r = check.reply
+    local rows = {}
+    if r == nil then
+        table.insert(rows, label("Checking the way to the server…", 13, MUTED, { key = "busy" }))
+    else
+        local problem = shared.text(r.error) or shared.text(r.problem)
+        if problem then
+            table.insert(rows, label(problem:sub(1, 1):upper() .. problem:sub(2), 14, "error", { key = "problem", fontWeight = "bold", maxLines = 4 }))
+        end
+        for i, s in r.steps or {} do
+            local glyph = s.status == "ok" and "check" or (s.status == "warn" and "alert-triangle" or "x")
+            local color = s.status == "ok" and "primary" or (s.status == "warn" and "tertiary" or "error")
+            table.insert(rows, ui.row({ key = "s" .. i, gap = 10, align = "center" }, {
+                ui.glyph({ name = glyph, size = 16, color = color }),
+                label(s.text, 13, nil, { flexGrow = 1, maxLines = 3 }),
+            }))
+        end
+        if shared.text(r.fix) then
+            table.insert(rows, label(r.fix, 13, nil, { key = "fix", maxLines = 12 }))
+        end
+        if trust then
+            table.insert(rows, trustBox())
+        end
+    end
+    return {
+        ui.row({ key = "head", gap = 8, align = "center" }, {
+            button({ key = "back", glyph = "arrow-left", text = "Back", variant = "ghost", onClick = function()
+                view = "list"
+                trust = nil
+                render()
+            end }),
+            label(check.name, 16, nil, { fontWeight = "bold", flexGrow = 1, maxLines = 1 }),
+            button({ key = "mount", text = "Mount", variant = "primary", enabled = r ~= nil, onClick = function()
+                shared.send("mount", { id = check.id })
+                view = "list"
+                render()
+            end }),
+            closeButton(),
+        }),
+        ui.scroll({ key = "check", gap = 10, flexGrow = 1 }, rows),
     }
 end
 
@@ -524,11 +764,18 @@ local function formView()
         end
         table.insert(rows, ui.row({ key = "whorow", gap = 10 }, who))
     end
-    table.insert(rows, field(
+    if f.protocol == "sftp" and trim(f.user) == "root" then
+        table.insert(rows, label("As root, a mistake here can change or delete anything on the server. A regular user is safer.",
+            12, "tertiary", { key = "roothint", maxLines = 2 }))
+    end
+    local canLogIn = loginProblem(f) == nil and not saving and not testing
+    table.insert(rows, ui.row({ key = "pathrow", gap = 10, align = "end" }, { field(
         "path",
         f.protocol == "smb" and "Share (and optional subfolder)" or (f.protocol == "nfs" and "Exported path" or "Path"),
         f.protocol == "smb" and "media" or (f.protocol == "nfs" and "/srv/media" or "/home/you")
-    ))
+    ), button({ key = "browse", text = "Browse…", tooltip = "See the folders on the server", enabled = canLogIn, onClick = function()
+        openBrowser(formBody(f), trim(f.path), { use = true, add = f.id == "", back = "form" })
+    end }) }))
     if not noLogin(f) then
         local hint = "kept in your keyring"
         if f.hasPassword and not f.clearPassword then
@@ -550,6 +797,16 @@ local function formView()
         end
     end
     if f.protocol == "sftp" then
+        table.insert(rows, ui.row({ key = "keyrow", gap = 10, align = "center" }, {
+            label(isArmed("key") and "Copies this computer's key to the server and removes the saved password. Anyone using your account here can then log in there."
+                or "Use an SSH key instead: no password needed, also when mounting at login.", 12, MUTED, { flexGrow = 1, maxLines = 3 }),
+            button({ key = "setupkey", text = isArmed("key") and "Set it up?" or "Set up key", variant = isArmed("key") and "primary" or "outline",
+                enabled = canLogIn, onClick = function()
+                    if confirm("key") then
+                        submit("key")
+                    end
+                end }),
+        }))
         table.insert(rows, choice("backend", "Mount with", { { "gio", "gio (file manager)" }, { "sshfs", "sshfs (real folder)" } }))
         table.insert(rows, label(
             f.backend == "sshfs" and "Mounts in ~/Mounts/<name>. Every program can use it."
@@ -561,13 +818,10 @@ local function formView()
     -- Outside the scroll area, so the answer is in view wherever the form is scrolled to.
     local result = nil
     if testResult then
-        local text = testResult.message
-        if testResult.fix ~= "" then
-            text ..= "\n" .. testResult.fix
-        end
+        local text = failureText(testResult)
         result = ui.column({
             key = "result", padding = 10, radius = 8, fill = testResult.ok and "primary/0.14" or "error/0.14",
-        }, { label(text, 12, nil, { maxLines = 8 }) })
+        }, { label(text, 12, nil, { maxLines = 12 }) })
     end
 
     local problem = formProblem(f)
@@ -594,6 +848,9 @@ local function formView()
     }
     if result then
         table.insert(children, #children, result)
+    end
+    if trust then
+        table.insert(children, #children, trustBox())
     end
     return children
 end
@@ -667,7 +924,16 @@ function render()
     if not isOpen then
         return
     end
-    local children = view == "form" and form and formView() or (view == "log" and logView() or listView())
+    local children
+    if view == "form" and form then
+        children = formView()
+    elseif view == "browse" and browse then
+        children = browseView()
+    elseif view == "check" and check then
+        children = checkView()
+    else
+        children = view == "log" and logView() or listView()
+    end
     local notes = {}
     if snap and shared.text(snap.listError) then
         table.insert(notes, banner("listerror", snap.listError, "error"))
@@ -706,7 +972,61 @@ noctalia.state.watch("nm.event", function(encoded)
         log = { text = e.text, path = e.path }
         render()
     elseif e.kind == "test" and form and e.token == formToken then
-        testResult = { ok = e.ok, message = e.message, fix = e.fix }
+        testResult = { ok = e.ok, message = e.message, fix = e.fix, steps = e.steps }
+        trust = e.host_key and { key = e.host_key, again = function()
+            submit("test")
+        end } or nil
+        render()
+    elseif e.kind == "key" and form and e.token == formToken then
+        local r = e.reply
+        trust = r.host_key and { key = r.host_key, again = function()
+            submit("key")
+        end } or nil
+        if r.ok then
+            form.password, form.clearPassword, form.hasPassword, form.copyFrom = "", false, false, ""
+            formSerial += 1
+            testResult = { ok = true, message = "The key works. This server no longer needs a password." }
+        else
+            testResult = { ok = false, message = r.error or r.message, fix = r.fix, steps = r.steps }
+        end
+        render()
+    elseif e.kind == "browse" and browse and e.token == browse.token then
+        local r = e.reply
+        if r.ok then
+            browse.folders = r.folders
+        else
+            browse.failure = failureText(r)
+            trust = r.host_key and { key = r.host_key, again = function()
+                look(browse.path)
+            end } or nil
+        end
+        render()
+    elseif e.kind == "add" and browse and e.token == browse.token then
+        if e.reply.error then
+            say(e.reply.error, true)
+            return
+        end
+        local names = {}
+        for _, c in e.reply.added or {} do
+            table.insert(names, c.name)
+        end
+        browse, form, view = nil, nil, "list"
+        say(`Added {table.concat(names, ", ")}`, false)
+    elseif e.kind == "trust" and trust and e.token == trust.token then
+        local again = trust.again
+        trust = nil
+        if e.reply.error then
+            say(e.reply.error, true)
+        else
+            again()
+        end
+    elseif e.kind == "check" and check and e.id == check.id then
+        check.reply = e
+        trust = e.host_key and { key = e.host_key, again = function()
+            shared.send("mount", { id = e.id })
+            view = "list"
+            render()
+        end } or nil
         render()
     elseif e.kind == "saved" then
         if e.error then
@@ -770,6 +1090,10 @@ end
 function onClose()
     isOpen = false
     noctalia.state.set("nm.panel", "closed")
+    browse, check, trust = nil, nil, nil -- browse.body can hold a password
+    if view ~= "log" then
+        view = form and "form" or "list"
+    end
     if form then
         if form.password ~= "" then
             form.password = ""
@@ -782,7 +1106,7 @@ function onClose()
 end
 
 function onKey(chord, pressed)
-    if not pressed or view == "form" then
+    if not pressed or view == "form" or view == "browse" or view == "check" then
         return
     end
     if chord == "ctrl+f" then

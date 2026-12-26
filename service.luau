@@ -9,6 +9,7 @@ local shared = require("./shared.luau")
 
 local LONG_DEADLINE_MS = 240000 -- longer than mountsctl's own timeouts added up
 local LIST_TIMEOUT_MS = 6000
+local RETRY_AFTER_MS = { 0, 15000, 30000, 60000 } -- after each failed reconnect; the last one repeats
 local END_MARK = "@@netmounts-end"
 local NOT_BUILT = "mountsctl didn't run. Build it with ./build.sh in the plugin folder."
 
@@ -25,6 +26,7 @@ local snap = {
 }
 local lastEncoded = nil
 local lastCmd = nil
+local retry = {} -- host -> { tries, at, running }: reconnecting what dropped
 local running = {} -- long commands: { deadline, finish }
 
 -- ── Publishing ───────────────────────────────────────────────────────────────
@@ -122,8 +124,52 @@ end
 -- ── State ────────────────────────────────────────────────────────────────────
 
 local listing, listAgain = false, false
+local refresh
 
-local function refresh()
+-- Bring back what dropped by itself: Wi-Fi reconnected, a server restarted, the computer
+-- slept. mountsctl first checks that the server answers, so a server that is off costs no
+-- login attempts, and it gives up by itself on anything waiting won't fix.
+local function reconnectLost()
+    if noctalia.getConfig("auto_reconnect") == false then
+        retry = {}
+        return
+    end
+    local now, lostHosts = noctalia.nowMs(), {}
+    for _, c in snap.connections do
+        local host = c.host:lower()
+        if c.lost and not snap.busy[c.id] then
+            lostHosts[host] = true
+            local r = retry[host] or { tries = 0, at = 0, running = false }
+            retry[host] = r
+            if not r.running and now >= r.at then
+                r.running = true
+                runLong({ "reconnect", c.id }, function(reply)
+                    r.running = false
+                    if reply.waiting then
+                        r.tries += 1
+                        r.at = noctalia.nowMs() + RETRY_AFTER_MS[math.min(r.tries + 1, #RETRY_AFTER_MS)]
+                    else
+                        r.tries, r.at = 0, 0
+                    end
+                    if reply.error then
+                        snap.errors[c.id] = reply.error
+                        report(`{c.name} couldn't be reconnected: {reply.error}`, true)
+                    elseif reply.connection then
+                        snap.errors[c.id] = nil
+                    end
+                    refresh()
+                end)
+            end
+        end
+    end
+    for host, r in table.clone(retry) do
+        if not lostHosts[host] and not r.running then
+            retry[host] = nil
+        end
+    end
+end
+
+function refresh()
     if listing then
         listAgain = true -- asked for during a list, e.g. after a mount: run once more
         return
@@ -149,6 +195,7 @@ local function refresh()
             snap.loaded = true
         end
         publish()
+        reconnectLost()
     end, LIST_TIMEOUT_MS)
 end
 
@@ -194,7 +241,9 @@ local function run(c, verb, finished)
         elseif r.error then
             report(`{c.name}: {r.error}`, true)
         else
-            report(c.name .. ((verb == "mount" or verb == "remount") and " mounted" or " unmounted"))
+            local done = (verb == "mount" or verb == "remount") and " mounted" or " unmounted"
+            local others = done == " unmounted" and shared.others(c) or nil
+            report(c.lost and done == " unmounted" and c.name .. ": stopped reconnecting" or c.name .. (others and ` and {others}` or "") .. done)
         end
     end)
 end
@@ -204,7 +253,8 @@ end
 local function runAll(mount)
     local hosts, left, total, failed = {}, 0, 0, {}
     for _, c in snap.connections do
-        if c.mounted ~= mount and not snap.busy[c.id] then
+        local todo = mount and not c.mounted or not mount and (c.mounted or c.lost)
+        if todo and not snap.busy[c.id] then
             local host = c.host:lower()
             hosts[host] = hosts[host] or {}
             table.insert(hosts[host], c)
@@ -296,6 +346,24 @@ function actions.open(cmd)
     end
 end
 
+-- A shell on the server, in the terminal chosen in Noctalia.
+function actions.ssh(cmd)
+    local c = find(cmd.id)
+    if c == nil or c.protocol ~= "sftp" then
+        report(c and `{c.name} doesn't use SSH` or `No connection '{cmd.id}'`, true)
+    elseif not noctalia.runInTerminal(quote(binary()) .. " ssh " .. quote(c.id)) then
+        report("Couldn't open a terminal. Choose one in Noctalia's settings.", true)
+    end
+end
+
+-- Why isn't it working? Answers with a "check" event.
+function actions.check(cmd)
+    runLong({ "check", cmd.id }, function(r)
+        event("check", { id = cmd.id, error = r.error, steps = r.steps, problem = r.problem, fix = r.fix, host_key = r.host_key })
+        refresh()
+    end)
+end
+
 function actions.autostart(cmd)
     runShort({ "autostart", cmd.on and "enable" or "disable", cmd.id }, function(r)
         if r.error then
@@ -365,8 +433,22 @@ function actions.test(cmd)
             ok = r.ok == true,
             message = r.error or r.message or "",
             fix = r.fix or "",
+            steps = r.steps,
+            host_key = r.host_key,
         })
     end)
+end
+
+-- These answer with an event of the same name, holding mountsctl's reply.
+for action, verb in { browse = "browse", add = "add", key = "setup-key", trust = "trust" } do
+    actions[action] = function(cmd)
+        withRequest(cmd, verb, action == "add" and "saving" or "testing", function(r)
+            event(action, { token = cmd.token, reply = r })
+            if action ~= "browse" then
+                refresh()
+            end
+        end)
+    end
 end
 
 function actions.log(cmd)
@@ -437,7 +519,7 @@ function onIpc(name, payload)
         shared.open(false)
     elseif name == "mount_all" or name == "unmount_all" or name == "refresh" then
         dispatch({ action = name })
-    elseif name == "mount" or name == "unmount" or name == "toggle" or name == "open" then
+    elseif name == "mount" or name == "unmount" or name == "toggle" or name == "open" or name == "ssh" then
         dispatch({ action = name, id = id })
     else
         noctalia.log(`netmounts: unknown event '{name}'`)

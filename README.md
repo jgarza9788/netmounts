@@ -1,14 +1,14 @@
 # Net Mounts
 
 Manage your network mounts (SMB, SFTP/SSH, NFS) from a window or a panel in
-[Noctalia](https://noctalia.dev). Save a connection once, then mount and unmount it with a click, open it in your file manager, or have it mount when you log in. Passwords
-live in your keyring, never in a config file.
+[Noctalia](https://noctalia.dev). Save a connection once, then mount it with a click or when you log in. If it drops, it
+comes back by itself, and if it can't, Net Mounts tells you why. Passwords live in your keyring, never in a config file.
 
-![The window, tiled like any other: saved connections with mount, unmount, open and a menu](screenshots/window.png)
+![The window, tiled like any other: saved connections with mount, SSH, mount at login, add folders, edit, duplicate and delete](screenshots/window.png)
 
 Or as a panel that floats above your windows:
 
-![The panel: saved connections with mount, unmount, open, mount at login, edit, duplicate and delete](screenshots/list.png)
+![The panel: the same connections and actions](screenshots/list.png)
 
 This is the Noctalia version of [mounts](https://github.com/jgarza9788/mounts), a plugin for the Omarchy shell. The
 interface is new (Luau instead of QML); the Rust helper that does the mounting is the same one, adapted. It is made
@@ -19,7 +19,8 @@ for and tested on Umbriel, but doesn't use anything specific to that compositor.
 | Field | Value |
 | --- | --- |
 | ID | `jgarza/netmounts` |
-| Entries | Panel: `panel`, bar widget: `widget`, launcher provider: `/mnt`, service: `service` |
+| Entries | Panel: `panel`, bar widget: `widget`, launcher provider: `launcher`, service: `service` |
+| Launcher Prefix | `/mnt` |
 
 ## Window or panel
 
@@ -27,21 +28,44 @@ By default Net Mounts opens as a **window**. It is a normal application window (
 and moves it like any other, and it follows Noctalia's GTK colors as they change. Noctalia panels are overlays and can't
 do that. If you prefer the overlay, set **Open as** to **Panel** in the plugin's settings. Both do the same things.
 
-The window needs `gtk4`, `libadwaita` and `python3-gobject`; without them the panel opens instead. The window's app id is
+The window needs `gtk4`, `libadwaita` and `python3-gobject-base`; without them the panel opens instead. The window's app id is
 `io.github.jgarza9788.netmounts`, for window rules. `./setup.sh --desktop` adds it to your application list.
 
 ## What it does
 
-- **Two ways to mount**, chosen per connection:
-  - **gio** (default): GVfs, no root; the share also shows up in GTK file managers.
-  - **sshfs** (SFTP only): a normal folder under `~/Mounts/<name>`, for tools that need a real path.
+**Stay connected**
+
+- **Reconnects by itself** when a mount drops: Wi-Fi reconnected, the server restarted, the computer slept. It first
+  checks that the server answers, so a server that is off costs no login attempts. What you unmount in Net Mounts stays
+  unmounted, and **Stop** ends the attempts.
+- **Mounts at login**: a systemd user service mounts the connections you chose. A server that is off at login is mounted
+  once it is back.
 - **Mount all and Unmount all**, with one login per host at a time, so a server doesn't block you for too many logins.
-- **Test** a connection before saving it.
-- **Busy and dead mounts**: a failed unmount names what is using the folder and offers **Force unmount**. A dead sshfs
-  mount shows as disconnected, with a **Remount** button.
-- **Mount at login**: a systemd user service mounts the connections you chose and sends one notification. Unreachable
-  hosts and a locked keyring are retried for about 2 minutes.
+
+**Know what is wrong**
+
+- **Why?** checks the way to the server step by step (name, network route, port, SSH greeting) and shows where it stops
+  and what to do. It can tell a server that is off from a closed port, a frozen server, or a fault on this computer.
 - **A log with fixes**: every failure is recorded with the problem, what to do about it, and the raw output.
+- **Busy mounts**: a failed unmount names what is using the folder and offers **Force unmount**.
+
+![Why? names the step that fails and how to fix it](screenshots/why.png)
+
+**Set up quickly**
+
+- **Browse** the folders, SMB shares or NFS exports on a server, and add several at once with one login.
+- **SSH keys**: **Set up** logs in once with your password and copies this computer's key to the server. Mounting then
+  needs no password, and doesn't wait for the keyring to be unlocked.
+- **New servers**: shows an SSH server's fingerprint and asks before trusting it.
+- **SSH** opens a terminal on the server, in the connection's folder.
+- **Test** a connection before saving it.
+
+![Ticking folders on a server to add them as connections](screenshots/browse.png)
+
+**Two ways to mount**, chosen per connection:
+
+- **gio** (default): GVfs, no root; the share also shows up in GTK file managers.
+- **sshfs** (SFTP only): a normal folder under `~/Mounts/<name>`, for tools that need a real path.
 
 ## Install
 
@@ -68,9 +92,11 @@ Then add the **Net Mounts** widget to your bar in Noctalia's Settings.
 
 It is safe to run again: it skips what is already done.
 
+## Requirements
+
 | Needed for | Fedora package |
 | --- | --- |
-| everything | `glib2` (`gio`), `libsecret` (`secret-tool`), `gvfs`, `openssh-clients`, `xdg-utils`, `python3` |
+| everything | `glib2` (`gio`), `libsecret` (`secret-tool`), `gvfs`, `openssh-clients` (`ssh`), `xdg-utils` (`xdg-open`), `python3` |
 | the window | `gtk4`, `libadwaita`, `python3-gobject-base`, `adwaita-icon-theme` |
 | saved passwords | a keyring: `oo7-daemon`, `pam_oo7` and `gcr3`, or one you already have |
 | SMB shares | `gvfs-smb` |
@@ -78,6 +104,8 @@ It is safe to run again: it skips what is already done.
 | the sshfs backend | `fuse-sshfs`, `fuse3` |
 | the notification after login | `libnotify` |
 | naming what keeps a mount busy | `psmisc` |
+| finding out why a server can't be reached | `iproute`, `iputils` |
+| browsing NFS exports | `nfs-utils` |
 
 On other distributions, setup prints the package names for you to install, then does the rest when you run it again.
 
@@ -103,7 +131,7 @@ edits that file for you, because a mistake there can lock you out.
 -session  optional  pam_oo7.so auto_start
 ```
 
-## Use
+## Usage
 
 Open it in any of these ways:
 
@@ -127,7 +155,7 @@ password.
 From a script or a keybind:
 
 ```sh
-noctalia msg plugin jgarza/netmounts:service all mount nas      # also: unmount, toggle, open
+noctalia msg plugin jgarza/netmounts:service all mount nas      # also: unmount, toggle, open, ssh
 noctalia msg plugin jgarza/netmounts:service all mount_all      # also: unmount_all, refresh
 noctalia msg panel-open jgarza/netmounts:panel log              # also: new, "edit nas", or text to search for
 ```
@@ -140,13 +168,25 @@ saved password or **Guest access**.
 **NFS:** there is no login, so the form hides User and Password. gvfs-nfs connects from an unprivileged port, so the
 export needs the `insecure` option in `/etc/exports`.
 
-**SFTP:** connect once with `ssh user@host` first, so the server's host key is known.
+**SFTP:** the first time you connect to a server, **Test** and **Browse** show its key fingerprint. Trust it only if it is
+the right server. If a known server's key changes, Net Mounts refuses to connect until you have found out why.
+
+**SSH keys:** the key is `~/.ssh/id_ed25519`, made without a passphrase if you have no SSH key yet, so it works while
+nobody is there to type one. Anyone who can use your account on this computer can then log in to that server too. A key
+that has a passphrase isn't used.
+
+**Several folders on one server:** gio opens one connection per server and login, so those folders are mounted and
+unmounted together. Net Mounts asks before an unmount that takes others along.
+
+**Ejecting in a file manager** looks the same as a lost connection, so Net Mounts mounts it again. Unmount it here
+instead, or turn off **Reconnect automatically**.
 
 ## Settings
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `open_with` | select | `window` | What the bar icon, launcher and `show` open: `window` or `panel` (plugin setting) |
+| `auto_reconnect` | bool | `true` | Mount a connection again when it drops by itself (plugin setting) |
 | `poll_interval` | int | `15` | Seconds between checks while the panel is closed (plugin setting) |
 | `show_count` | bool | `true` | Show the number of mounted connections (widget) |
 | `hide_when_empty` | bool | `false` | Hide the icon until a connection is saved (widget) |
@@ -157,6 +197,7 @@ export needs the `insecure` option in `/etc/exports`.
 | --- | --- |
 | Saved connections (no passwords) | `~/.config/netmounts/connections.toml` |
 | Log | `~/.local/state/netmounts/mounts.log` |
+| What should be mounted right now | `$XDG_RUNTIME_DIR/netmounts/` (gone after you log out) |
 | sshfs mounts | `~/Mounts/<id>` (the name in lowercase, with dashes) |
 | gio mounts | `/run/user/<uid>/gvfs/` |
 | Login service | `~/.config/systemd/user/jgarza-netmounts-autostart.service` |
@@ -170,7 +211,8 @@ handles the config, keyring, `gio`, `sshfs` and systemd, and prints JSON. You ca
 
 ```sh
 bin/mountsctl list            # saved connections and whether each is mounted
-bin/mountsctl mount nas       # also: unmount nas [--force], remount nas
+bin/mountsctl mount nas       # also: unmount nas [--force], remount nas, ssh nas
+bin/mountsctl check nas       # why it can't be reached, without logging in
 bin/mountsctl log             # the log; `log clear` starts a new one
 bin/mountsctl deps            # which tools are installed
 ```
@@ -178,7 +220,12 @@ bin/mountsctl deps            # which tools are installed
 The window sends a password you type to `mountsctl` through a pipe. The panel can't, so it uses a file only you can read, in `$XDG_RUNTIME_DIR` (kept in memory, not on disk).
 `mountsctl` deletes that file as it reads it. A password is never part of a command line.
 
-Tests: `cd helper && cargo test`, then `tests/negative.sh`, which runs `mountsctl` in a sandbox with fake tools, and `tests/setup.sh`, which does the same for `setup.sh`.
+Tests, none of which touch your own mounts, keys or servers:
+
+- `cd helper && cargo test`
+- `tests/negative.sh`: failures, passwords and config, with fake tools
+- `tests/setup.sh`: `setup.sh`, with fake tools
+- `tests/sftp.sh`: the real `gio` against a throwaway SFTP server, in a sandbox (needs `bwrap` and Python's `asyncssh`)
 
 ### Verifying the prebuilt binary
 

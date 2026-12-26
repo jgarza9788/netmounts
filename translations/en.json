@@ -4,6 +4,10 @@
       "label": "Refresh every (seconds)",
       "description": "How often the state of your connections is checked while the panel is closed."
     },
+    "auto_reconnect": {
+      "label": "Reconnect automatically",
+      "description": "Mount a connection again when it drops by itself, for example after Wi-Fi reconnects or the server restarts. One you unmount in Net Mounts stays unmounted."
+    },
     "open_with": {
       "label": "Open as",
       "description": "What the bar icon and the launcher open. A window is tiled with your other windows; a panel floats above them.",

@@ -17,6 +17,11 @@ use std::process::{Command, Stdio};
 use std::os::unix::process::CommandExt;
 use std::time::{Duration, Instant};
 
+mod browse;
+mod net;
+mod ssh;
+mod wanted;
+
 const SERVICE: &str = "jgarza.netmounts";
 const UNIT_NAME: &str = "jgarza-netmounts-autostart.service";
 
@@ -367,6 +372,26 @@ fn gvfs_matches(c: &Connection, entry: &str) -> bool {
     }
 }
 
+/// Is `at`, from `gio mount -l` (e.g. `sftp://root@nas:2222/`), the mount `c` uses?
+fn uri_matches(c: &Connection, at: &str) -> bool {
+    let Some(rest) = at.strip_prefix(&format!("{}://", c.protocol)) else { return false };
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (user, server) = authority.rsplit_once('@').map_or((None, authority), |(u, h)| (Some(unpct(u)), h));
+    // The last ':' starts a port, unless it is inside an IPv6 address's brackets.
+    let (host, port) = match server.rsplit_once(':') {
+        Some((h, p)) if !p.contains(']') => (h, p.parse().ok()),
+        _ => (server, None),
+    };
+    host.trim_matches(['[', ']']).eq_ignore_ascii_case(&c.host)
+        && port.unwrap_or(net::port_of(&Connection { port: None, ..c.clone() })) == net::port_of(c)
+        && (c.user.is_empty() || user.is_none_or(|u| u == c.user || u.ends_with(&format!(";{}", c.user))))
+        && match c.protocol.as_str() {
+            "smb" => unpct(path.split('/').next().unwrap_or("")).eq_ignore_ascii_case(smb_share(c)),
+            "nfs" => nfs_subpath(&c.path, Some(&unpct(path))).is_some(),
+            _ => true,
+        }
+}
+
 /// The folder for `c` inside its mount. GVfs mounts the whole server, share or export,
 /// so the configured subfolder has to be added to the mount's root.
 fn local_path(c: &Connection, root: &str) -> String {
@@ -562,6 +587,7 @@ fn secret_store(c: &Connection, password: &str) -> Res<()> {
     }
 }
 
+const HOST_KEY: &str = "the server's SSH host key isn't trusted yet, or it has changed";
 const NO_KEYRING: &str = "no keyring service is running";
 const NO_KEYRING_FIX: &str = "Start one: install and enable gnome-keyring, KWallet or oo7-daemon (see \"Keyring\" in the README), then try again.";
 
@@ -631,10 +657,10 @@ fn mounted_at(c: &Connection) -> Option<String> {
     }
     // gvfsd-fuse not running: fall back to the mount list.
     let o = run("gio", &sv(&["mount", "-l"]), None, 15);
-    let want = format!("{}://{}", c.protocol, c.host.to_lowercase());
-    o.text
+    o.stdout
         .lines()
-        .any(|l| l.to_lowercase().contains(&want))
+        .filter_map(|l| l.rsplit_once(" -> "))
+        .any(|(_, at)| uri_matches(c, at.trim()))
         .then(String::new)
 }
 
@@ -644,37 +670,95 @@ fn mounted_path(c: &Connection) -> Option<String> {
 }
 
 /// Is this folder answering? A dead FUSE mount fails with ENOTCONN, or just hangs.
-fn stat_alive(path: &Path, wait: Duration) -> bool {
+fn alive(path: &Path, wait: Duration) -> Alive {
     const ENOTCONN: i32 = 107;
     let p = path.to_path_buf();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(fs::metadata(&p).err().and_then(|e| e.raw_os_error()));
     });
-    !matches!(rx.recv_timeout(wait), Ok(Some(ENOTCONN)) | Err(_))
+    match rx.recv_timeout(wait) {
+        Ok(Some(ENOTCONN)) => Alive::Dead,
+        Ok(_) => Alive::Yes,
+        Err(_) => Alive::Hanging,
+    }
 }
 
-fn view(c: &Connection) -> Value {
-    let at = mounted_path(c);
-    let stale = c.backend == "sshfs" && at.is_some() && !stat_alive(&mountpoint(c), Duration::from_secs(2));
-    let mut v = serde_json::to_value(c).unwrap_or(Value::Null);
-    if let Value::Object(m) = &mut v {
-        // Where it lives (or will live) on this computer: the sshfs folder is fixed;
-        // GVfs picks its own folder, known only once mounted.
-        let location = match (&at, c.backend.as_str()) {
-            (Some(p), _) if !p.is_empty() => p.clone(),
-            (_, "sshfs") => mountpoint(c).to_string_lossy().into_owned(),
-            _ => String::new(),
-        };
-        m.insert("uri".into(), json!(uri(c)));
-        m.insert("mounted".into(), json!(at.is_some()));
-        m.insert("stale".into(), json!(stale));
-        m.insert("mountpoint".into(), json!(at.unwrap_or_default()));
-        m.insert("location".into(), json!(location));
-        let err = if m.get("mounted") == Some(&json!(true)) { None } else { last_errors().remove(&c.id) };
-        m.insert("last_error".into(), json!(err));
-    }
-    v
+/// The same mount seen twice: GVfs mounts a whole server (or share), so connections to
+/// different folders of it come and go together.
+fn shares_mount(a: &Connection, b: &Connection) -> bool {
+    a.backend == "gio" && b.backend == "gio" && a.protocol == b.protocol
+        && a.host.eq_ignore_ascii_case(&b.host) && net::port_of(a) == net::port_of(b)
+        && match a.protocol.as_str() {
+            "smb" => smb_share(a).eq_ignore_ascii_case(smb_share(b)),
+            _ => a.user == b.user,
+        }
+}
+
+/// The other connections that use the mount `c` uses right now.
+fn mounted_with<'a>(cfg: &'a Config, c: &Connection) -> Vec<&'a Connection> {
+    let Some(root) = mounted_at(c) else { return Vec::new() };
+    cfg.connections
+        .iter()
+        .filter(|x| x.id != c.id && x.backend == "gio" && c.backend == "gio")
+        .filter(|x| mounted_at(x).is_some_and(|r| if root.is_empty() { shares_mount(x, c) } else { r == root }))
+        .collect()
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Alive {
+    Yes,
+    /// The connection is gone for good.
+    Dead,
+    /// No answer yet; sshfs may still recover by itself.
+    Hanging,
+}
+
+fn views(cfg: &Config) -> Vec<Value> {
+    let wanted = wanted::read();
+    let errors = last_errors();
+    let roots: Vec<Option<String>> = cfg.connections.iter().map(mounted_at).collect();
+    cfg.connections
+        .iter()
+        .zip(&roots)
+        .map(|(c, root)| {
+            let at = root.as_ref().map(|r| local_path(c, r));
+            let alive = if c.backend == "sshfs" && at.is_some() { alive(&mountpoint(c), Duration::from_secs(2)) } else { Alive::Yes };
+            let others: Vec<&str> = cfg.connections.iter().zip(&roots)
+                .filter(|(x, r)| c.backend == "gio" && x.id != c.id && x.backend == "gio" && root.is_some() && *r == root
+                    && (root.as_deref() != Some("") || shares_mount(x, c)))
+                .map(|(x, _)| x.name.as_str())
+                .collect();
+            let mut v = serde_json::to_value(c).unwrap_or(Value::Null);
+            if let Value::Object(m) = &mut v {
+                // Where it lives (or will live) on this computer: the sshfs folder is fixed;
+                // GVfs picks its own folder, known only once mounted.
+                let location = match (&at, c.backend.as_str()) {
+                    (Some(p), _) if !p.is_empty() => p.clone(),
+                    (_, "sshfs") => mountpoint(c).to_string_lossy().into_owned(),
+                    _ => String::new(),
+                };
+                let want = wanted.get(&c.id);
+                m.insert("uri".into(), json!(uri(c)));
+                m.insert("mounted".into(), json!(at.is_some()));
+                m.insert("stale".into(), json!(alive != Alive::Yes));
+                m.insert("last_error".into(), json!(if at.is_some() { None } else { errors.get(&c.id) }));
+                // It was mounted and dropped by itself; `waiting` says why it isn't back yet.
+                m.insert("lost".into(), json!(want.is_some() && (at.is_none() || alive == Alive::Dead)));
+                // One connection per host is tried at a time, so its reason holds for the others.
+                let why = cfg.connections.iter().filter(|x| x.host.eq_ignore_ascii_case(&c.host)).filter_map(|x| wanted.get(&x.id)).map(|w| w.reason()).find(|w| !w.is_empty());
+                m.insert("waiting".into(), json!(want.and(why).unwrap_or("")));
+                m.insert("shared_with".into(), json!(others));
+                m.insert("mountpoint".into(), json!(at.unwrap_or_default()));
+                m.insert("location".into(), json!(location));
+            }
+            v
+        })
+        .collect()
+}
+
+fn view(cfg: &Config, id: &str) -> Value {
+    cfg.connections.iter().position(|c| c.id == id).map(|i| views(cfg).swap_remove(i)).unwrap_or(Value::Null)
 }
 
 /// Recognise raw gio / sshfs output: (what happened, what the user should do about it).
@@ -700,7 +784,7 @@ fn classify(raw: &str) -> Option<(&'static str, &'static str)> {
          "Install fuse3 and sshfs (Fedora: sudo dnf install fuse3 fuse-sshfs) and make sure /dev/fuse exists. A reboot may be needed after installing.")
     } else if has(&["host key verification failed", "remote host identification has changed", "identity of the remote"]) {
         // Before the auth check: ssh's changed-key warning also mentions password authentication.
-        ("the server's SSH host key isn't trusted yet, or it has changed",
+        (HOST_KEY,
          "First connection: run ssh USER@HOST once in a terminal and check the fingerprint before accepting it. \
           If the key changed and you expected that (the server was reinstalled): ssh-keygen -R HOST, then connect once. \
           If you didn't expect a change, stop and check the server first.")
@@ -831,23 +915,92 @@ fn log_event(level: &str, who: &str, what: &str, problem: &str, fix: &str, raw: 
     }
 }
 
+/// What a failure means for trying again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    /// The server can't be reached (yet): worth retrying while the network comes up.
+    Network,
+    /// The computer is there, but the service isn't answering properly.
+    Down,
+    Keyring,
+    /// Trying again would fail the same way, and could count as another failed login.
+    Other,
+}
+
 /// A logged failure: the short message for the UI plus what went wrong and how to fix it.
+#[derive(Debug)]
 struct Failure {
     message: String,
-    problem: &'static str,
-    fix: &'static str,
+    problem: String,
+    fix: String,
+    kind: Kind,
+    /// What was checked to find the cause, when that was needed.
+    steps: Vec<net::Step>,
 }
 
-/// Log a failed mount/unmount of `c` and return the friendly message for the UI.
-fn fail(c: &Connection, action: &str, raw: &str) -> String {
-    fail_full(c, action, raw).message
+impl Failure {
+    fn new(problem: &str, fix: &str) -> Failure {
+        Failure { message: problem.into(), problem: problem.into(), fix: fix.into(), kind: Kind::Other, steps: Vec::new() }
+    }
+
+    fn untrusted_host_key(&self) -> bool {
+        self.problem.starts_with(HOST_KEY)
+    }
+
+    /// Could it start working without the user changing anything?
+    fn may_pass(&self) -> bool {
+        matches!(self.kind, Kind::Network | Kind::Down)
+    }
 }
 
-fn fail_full(c: &Connection, action: &str, raw: &str) -> Failure {
-    let f = describe_failure(c, raw);
+/// A failed test, browse or key setup, as the UI shows it.
+fn failure_json(c: &Connection, f: &Failure) -> Value {
+    let key = if f.untrusted_host_key() { ssh::new_host_key(c) } else { None };
+    json!({"ok": false, "message": f.message, "problem": f.problem, "fix": f.fix, "steps": net::steps_json(&f.steps), "host_key": key})
+}
+
+/// Log a failed mount/unmount of `c`, after finding out more about network trouble.
+fn fail(c: &Connection, action: &str, raw: &str) -> Failure {
+    let f = diagnose(c, raw);
     let who = format!("{} ({})", c.name, uri(c));
-    log_event("ERROR", &who, action, f.problem, f.fix, raw);
+    let checked: Vec<&str> = f.steps.iter().map(|s| s.text.as_str()).collect();
+    let raw = if checked.is_empty() { raw.trim().to_string() } else { format!("{}\nChecked: {}", raw.trim(), checked.join("; ")) };
+    log_event("ERROR", &who, action, &f.problem, &f.fix, &raw);
     f
+}
+
+fn kind_of(raw: &str) -> Kind {
+    let problem = classify(raw).map_or("", |(p, _)| p);
+    let is = |starts: &[&str]| starts.iter().any(|p| problem.starts_with(p));
+    if is(&["can't reach the host", "can't find that host"]) {
+        Kind::Network
+    } else if is(&["connection refused", "connected, but the server never answered", "the host closed the connection"]) {
+        Kind::Down
+    } else if is(&["couldn't read the stored password"]) {
+        Kind::Keyring
+    } else {
+        Kind::Other
+    }
+}
+
+/// `describe_failure`, and for network trouble a look at which step really fails. That look
+/// also decides whether to retry: a hostile server can print "no route to host", but it
+/// can't answer and be unreachable at the same time.
+fn diagnose(c: &Connection, raw: &str) -> Failure {
+    let f = describe_failure(c, raw);
+    if !f.may_pass() {
+        return f;
+    }
+    let r = net::probe(c);
+    if r.reach == net::Reach::Ok {
+        return Failure { kind: Kind::Down, steps: r.steps, ..f };
+    }
+    let kind = match r.reach {
+        net::Reach::NotFound | net::Reach::NoNetwork | net::Reach::LostRoute | net::Reach::NoReply => Kind::Network,
+        net::Reach::NotSsh => Kind::Other,
+        _ => Kind::Down,
+    };
+    Failure { message: r.problem.clone(), problem: r.problem, fix: r.fix, kind, steps: r.steps }
 }
 
 fn describe_failure(c: &Connection, raw: &str) -> Failure {
@@ -860,29 +1013,138 @@ fn describe_failure(c: &Connection, raw: &str) -> Failure {
         let problem = "the NFS server refused this computer";
         return Failure {
             message: format!("{problem} ({})", raw.trim().lines().next().unwrap_or("")),
-            problem,
-            fix: "gvfs-nfs connects from an unprivileged port, so the export needs the 'insecure' option (and this computer allowed) in /etc/exports on the server. Then run: exportfs -ra",
+            ..Failure::new(problem, "gvfs-nfs connects from an unprivileged port, so the export needs the 'insecure' option (and this computer allowed) in /etc/exports on the server. Then run: exportfs -ra")
         };
     }
-    Failure { message: friendly(raw), problem, fix }
+    Failure { message: friendly(raw), kind: kind_of(raw), ..Failure::new(problem, fix) }
 }
 
 // ── Mount / unmount ──────────────────────────────────────────────────────────
 
-fn do_mount(c: &Connection) -> Res<()> {
+fn do_mount(c: &Connection) -> Result<(), Failure> {
     if mounted_at(c).is_some() {
         return Ok(());
     }
     let password = secret_lookup(c).map_err(|e| fail(c, "mount", &e))?;
     if c.backend == "sshfs" {
-        return sshfs_mount(c, &mountpoint(c), password.as_deref(), "mount").map_err(|f| f.message);
+        return sshfs_mount(c, &mountpoint(c), password.as_deref(), "mount");
     }
     let o = gio_mount(c, password.as_deref());
     if o.ok || o.text.contains("already mounted") { Ok(()) } else { Err(fail(c, "mount", &o.text)) }
 }
 
+/// Mount because the user asked, and remember that it should stay mounted.
+fn mount_and_remember(c: &Connection) -> Res<()> {
+    let res = do_mount(c);
+    match &res {
+        Ok(()) => wanted::add(&c.id),
+        // It was already waiting for its server: keep waiting.
+        Err(f) if f.may_pass() => wanted::still_waiting(&c.id, &f.problem),
+        Err(_) => { wanted::drop_ids(&[&c.id]); }
+    }
+    let res = res.map_err(|f| f.message);
+    record_result(&c.id, &res);
+    res
+}
+
+/// Bring back a mount that dropped. Quiet while the server can't be reached: the caller
+/// tries again later. Anything that won't fix itself ends the attempts.
+fn reconnect(cfg: &Config, c: &Connection) -> Res<Value> {
+    if !wanted::has(&c.id) {
+        return Ok(json!({"ok": true, "skipped": true}));
+    }
+    let dead = c.backend == "sshfs" && alive(&mountpoint(c), Duration::from_secs(2)) == Alive::Dead;
+    if mounted_at(c).is_some() && !dead {
+        wanted::still_waiting(&c.id, "");
+        return Ok(json!({"ok": true, "connection": view(cfg, &c.id)}));
+    }
+    let r = net::probe(c);
+    if r.reach != net::Reach::Ok {
+        wanted::still_waiting(&c.id, &r.problem);
+        return Ok(json!({"ok": true, "waiting": r.problem}));
+    }
+    if dead {
+        fuse_detach(&mountpoint(c), true); // a dead mount won't unmount normally
+    }
+    match do_mount(c) {
+        Ok(()) if !wanted::has(&c.id) => {
+            // The user pressed Unmount while this was running.
+            do_unmount(c, false)?;
+            Ok(json!({"ok": true, "skipped": true}))
+        }
+        Ok(()) => {
+            wanted::add(&c.id);
+            record_result(&c.id, &Ok(()));
+            log_event("INFO", &c.name, "reconnected", "", "", "");
+            Ok(json!({"ok": true, "connection": view(cfg, &c.id)}))
+        }
+        Err(f) if f.may_pass() => {
+            wanted::still_waiting(&c.id, &f.problem);
+            Ok(json!({"ok": true, "waiting": f.problem}))
+        }
+        Err(f) => {
+            wanted::drop_ids(&[&c.id]);
+            record_result(&c.id, &Err(f.message.clone()));
+            Err(f.message)
+        }
+    }
+}
+
+/// Unmount because the user asked. Connections that share the mount go with it, so none of
+/// them may be reconnected behind the user's back.
+fn unmount_and_forget(cfg: &Config, c: &Connection, force: bool) -> Res<()> {
+    let mut ids = vec![c.id.as_str()];
+    if mounted_at(c).is_some() {
+        ids.extend(mounted_with(cfg, c).iter().map(|x| x.id.as_str()));
+    } else {
+        // Stop waiting for it: bringing one of them back would bring back all.
+        ids.extend(cfg.connections.iter().filter(|x| x.id != c.id && shares_mount(x, c)).map(|x| x.id.as_str()));
+    }
+    let before = wanted::drop_ids(&ids);
+    do_unmount(c, force).inspect_err(|_| wanted::restore(before))
+}
+
+/// Why isn't this working? Checks the way to the server without logging in.
+fn cmd_check(cfg: &Config, c: &Connection) -> Value {
+    let r = net::probe(c);
+    let last = last_errors().remove(&c.id);
+    let mounted = mounted_at(c).is_some();
+    let mut host_key = None;
+    let (problem, fix) = if r.reach != net::Reach::Ok {
+        (r.problem.clone(), r.fix.clone())
+    } else if mounted {
+        (String::new(), "It is mounted and the server answers.".to_string())
+    } else {
+        match &last {
+            None => (String::new(), "The server answers. Mount should work.".to_string()),
+            // Nothing recognised means it came from an earlier check like this one.
+            Some(e) if classify(e).is_none() || kind_of(e) != Kind::Other => (String::new(), "The server answers now. Try Mount again.".to_string()),
+            Some(e) => {
+                let f = describe_failure(c, e);
+                if f.untrusted_host_key() {
+                    host_key = ssh::new_host_key(c);
+                }
+                (f.problem, f.fix)
+            }
+        }
+    };
+    json!({"ok": true, "connection": view(cfg, &c.id), "steps": r.steps_json(), "problem": problem, "fix": fix, "host_key": host_key})
+}
+
+/// The refusal for an SSH server this computer has never met. If the server can't be reached
+/// at all, that is the better thing to say, so then the mount goes ahead and fails by itself.
+fn unknown_server(c: &Connection) -> Option<Out> {
+    if c.protocol != "sftp" || ssh::is_known(c) || net::probe(c).reach != net::Reach::Ok {
+        return None;
+    }
+    Some(Out { ok: false, text: ssh::NOT_KNOWN.into(), stdout: String::new(), stderr: String::new(), timed_out: false })
+}
+
 /// gio asks User, Domain, Password (in that order) when it needs them.
 fn gio_mount(c: &Connection, password: Option<&str>) -> Out {
+    if let Some(o) = unknown_server(c) {
+        return o;
+    }
     if c.guest {
         return run("gio", &sv(&["mount", "-a", &uri(c)]), None, 60);
     }
@@ -896,7 +1158,7 @@ fn gio_mount(c: &Connection, password: Option<&str>) -> Out {
 
 /// Mount `c` with sshfs at `mp`. On failure the folder is cleaned up and the error logged.
 fn sshfs_mount(c: &Connection, mp: &Path, password: Option<&str>, action: &str) -> Result<(), Failure> {
-    fs::create_dir_all(mp).map_err(|e| fail_full(c, action, &format!("cannot create the mount folder {}: {e}", mp.display())))?;
+    fs::create_dir_all(mp).map_err(|e| fail(c, action, &format!("cannot create the mount folder {}: {e}", mp.display())))?;
     let args = sshfs_args(c, &mp.to_string_lossy(), password.is_some());
     let stdin = password.map(|p| format!("{p}\n"));
     let o = run("sshfs", &args, stdin.as_deref(), 60);
@@ -909,12 +1171,12 @@ fn sshfs_mount(c: &Connection, mp: &Path, password: Option<&str>, action: &str) 
         let m = "sshfs is not installed (Fedora: sudo dnf install fuse-sshfs, or run ./setup.sh --install)";
         let fix = "Install sshfs and fuse3 (Fedora: sudo dnf install fuse-sshfs fuse3) — or switch this connection to the gio backend (Edit).";
         log_event("ERROR", &c.name, action, m, fix, "");
-        return Err(Failure { message: m.into(), problem: m, fix });
+        return Err(Failure::new(m, fix));
     }
     // A timed-out sshfs can leave a dead FUSE mount behind; detach it, then drop the empty folder.
     fuse_detach(mp, true);
     let _ = fs::remove_dir(mp);
-    Err(fail_full(c, action, &explain_sshfs_reset(c, &o.text, password)))
+    Err(fail(c, action, &explain_sshfs_reset(c, &o.text, password)))
 }
 
 fn fuse_detach(mp: &Path, lazy: bool) -> bool {
@@ -934,7 +1196,7 @@ fn do_test(c: &Connection, password: Option<&str>) -> Value {
         None => "Connected.".to_string(),
     };
     let count = count_capped;
-    let failed = |f: Failure| json!({"ok": false, "message": f.message, "problem": f.problem, "fix": f.fix});
+    let failed = |f: Failure| failure_json(c, &f);
     // sshfs: only the saved connection's own folder counts (id is blank when settings changed).
     // gio: GVfs keys mounts by server/share, so an identical mount is the same mount.
     let already = if c.backend == "sshfs" && c.id.is_empty() { None } else { mounted_path(c) };
@@ -945,7 +1207,7 @@ fn do_test(c: &Connection, password: Option<&str>) -> Value {
     if c.backend == "sshfs" {
         let tmp = match private_temp_dir("test") {
             Ok(d) => d,
-            Err(e) => return failed(fail_full(c, "test", &format!("cannot create a private test folder: {e}"))),
+            Err(e) => return failed(fail(c, "test", &format!("cannot create a private test folder: {e}"))),
         };
         let mp = tmp.join("mnt");
         let result = match sshfs_mount(c, &mp, password, "test") {
@@ -965,7 +1227,7 @@ fn do_test(c: &Connection, password: Option<&str>) -> Value {
     }
     let o = gio_mount(c, password);
     if !o.ok && !o.text.contains("already mounted") {
-        return failed(fail_full(c, "test", &o.text));
+        return failed(fail(c, "test", &o.text));
     }
     let n = mounted_path(c).filter(|p| !p.is_empty()).and_then(|p| count(Path::new(&p)));
     // "already mounted" means it was there before the test, so it stays.
@@ -995,19 +1257,7 @@ fn explain_sshfs_reset(c: &Connection, raw: &str, password: Option<&str>) -> Str
     }
     let target = if c.user.is_empty() { c.host.clone() } else { format!("{}@{}", c.user, c.host) };
     let mut args = sv(&["-o", "ConnectTimeout=10", "-o", "NumberOfPasswordPrompts=1", "-T"]);
-    // Password: hand it to ssh through a throwaway SSH_ASKPASS helper (never on the command line).
-    let askpass = password.and_then(|_| {
-        use std::os::unix::fs::OpenOptionsExt;
-        let dir = private_temp_dir("askpass").ok()?;
-        let p = dir.join("askpass");
-        let written = fs::OpenOptions::new().create_new(true).write(true).mode(0o700).open(&p)
-            .and_then(|mut f| f.write_all(b"#!/bin/sh\nprintf '%s\\n' \"$MOUNTSCTL_PW\"\n"));
-        if written.is_err() {
-            let _ = fs::remove_dir(&dir);
-            return None;
-        }
-        Some(p)
-    });
+    let askpass = password.and_then(ssh::Askpass::new);
     if askpass.is_none() {
         args.extend(sv(&["-o", "BatchMode=yes"]));
     }
@@ -1022,16 +1272,11 @@ fn explain_sshfs_reset(c: &Connection, raw: &str, password: Option<&str>) -> Str
     // in ~/.bashrc) then sits waiting for input instead of running our command.
     let mut cmd = Command::new("ssh");
     cmd.args(&args);
-    if let (Some(ap), Some(pw)) = (&askpass, password) {
-        cmd.env("SSH_ASKPASS", ap).env("SSH_ASKPASS_REQUIRE", "force").env("MOUNTSCTL_PW", pw);
+    if let Some(ap) = &askpass {
+        ap.give_to(&mut cmd);
     }
     let o = run_with(cmd, "ssh", None, true, 20);
-    if let Some(ap) = &askpass {
-        let _ = fs::remove_file(ap);
-        if let Some(d) = ap.parent() {
-            let _ = fs::remove_dir(d);
-        }
-    }
+    drop(askpass);
     if o.timed_out {
         // Logged in (or still trying) but our command never ran: something is waiting for input.
         return format!(
@@ -1183,18 +1428,25 @@ fn mount_with_retries(c: &Connection) -> Res<()> {
         if started.elapsed() + Duration::from_secs(secs) > RETRY_BUDGET {
             break;
         }
-        // Only retry while the network may still be coming up. Retrying a bad
-        // password or a refused session just gets this machine penalised/banned.
-        if !last.as_ref().err().is_some_and(|e| retryable(e) && (e.starts_with("couldn't read") || !host_answers(c))) {
+        // Only retry while the network may still be coming up, or the keyring is still locked.
+        // Retrying a bad password or a refused session just gets this machine penalised/banned.
+        if !last.as_ref().err().is_some_and(|f| matches!(f.kind, Kind::Network | Kind::Keyring)) {
             break;
         }
         std::thread::sleep(Duration::from_secs(secs));
         last = do_mount(c);
     }
-    record_result(&c.id, &last);
-    if last.is_ok() {
-        log_event("INFO", &c.name, "mounted at login", "", "", "");
+    match &last {
+        Ok(()) => {
+            wanted::add(&c.id);
+            log_event("INFO", &c.name, "mounted at login", "", "", "");
+        }
+        // The server may just be off: the service mounts it once it is back.
+        Err(f) if f.may_pass() => wanted::waiting(&c.id, &f.problem),
+        Err(_) => {}
     }
+    let last = last.map_err(|f| f.message);
+    record_result(&c.id, &last);
     last
 }
 
@@ -1239,30 +1491,6 @@ fn autostart_run(cfg: &Config) -> Value {
         .collect();
     notify_autostart(&results);
     json!({"ok": true, "results": results})
-}
-
-/// Does anything answer on the host's port right now? Retrying only makes sense while the
-/// network is still coming up. A host that does answer is not "unreachable", whatever its
-/// error text says, so a hostile server can't keep the retry loop going by printing
-/// "no route to host".
-fn host_answers(c: &Connection) -> bool {
-    use std::net::ToSocketAddrs;
-    let port = c.port.unwrap_or(match c.protocol.as_str() {
-        "smb" => 445,
-        "nfs" => 2049,
-        _ => 22,
-    });
-    let host = c.host.trim_matches(['[', ']']);
-    (host, port)
-        .to_socket_addrs()
-        .map(|mut it| it.any(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_secs(3)).is_ok()))
-        .unwrap_or(false)
-}
-
-/// Is a mount error worth retrying at login (network not up yet), as opposed to
-/// one that will fail the same way again and count as another failed login?
-fn retryable(err: &str) -> bool {
-    ["can't reach the host", "can't find that host", "couldn't read the stored password"].iter().any(|p| err.starts_with(p))
 }
 
 /// Notification daemons render a little markup (<b>, <a href>, <img>); error text comes
@@ -1379,9 +1607,13 @@ fn cmd_save(cfg: &mut Config, input: &str) -> Res<Value> {
 
     let existing = cfg.connections.iter().position(|x| x.id == c.id && !c.id.is_empty());
     if let Some(old) = existing.map(|i| &cfg.connections[i]) {
+
         // The old mount would keep running, with nothing here pointing at it any more.
         if !same_target(old, &c) && mounted_at(old).is_some() {
             return Err(format!("{} is mounted — unmount it before changing its host, user, port, path, protocol or backend", old.name));
+        }
+        if !same_target(old, &c) {
+            wanted::drop_ids(&[&old.id]); // what should come back is not this any more
         }
     }
     match existing {
@@ -1406,13 +1638,23 @@ fn cmd_save(cfg: &mut Config, input: &str) -> Res<Value> {
     store(cfg)?;
     sync_unit(cfg)?;
     record_result(&c.id, &Ok(())); // the settings changed, so an old failure no longer applies
-    Ok(json!({"ok": true, "connection": view(&c)}))
+    Ok(json!({"ok": true, "connection": view(cfg, &c.id)}))
 }
 
 /// `test`: same JSON body as `save`, but nothing is stored. A blank password on an
 /// existing connection means "use the stored one" (unless clearPassword is set).
 fn cmd_test(cfg: &Config, input: &str) -> Res<Value> {
     let raw: Value = serde_json::from_str(input).map_err(|e| format!("bad JSON: {e}"))?;
+    let (c, password) = body_login(cfg, raw)?;
+    Ok(do_test(&c, password.as_deref()))
+}
+
+/// The connection in an unsaved form and the password it would use. The name may still be
+/// empty: it only shows in the log.
+fn body_login(cfg: &Config, mut raw: Value) -> Res<(Connection, Option<String>)> {
+    if raw["name"].as_str().is_none_or(|n| n.trim().is_empty()) {
+        raw["name"] = json!("New connection");
+    }
     let typed = body_password(cfg, &raw)?;
     let clear = raw.get("clearPassword").and_then(Value::as_bool).unwrap_or(false);
     let mut c = body_connection(raw)?;
@@ -1426,16 +1668,16 @@ fn cmd_test(cfg: &Config, input: &str) -> Res<Value> {
     if !saved.is_some_and(|s| same_target(s, &c)) {
         c.id = String::new();
     }
-    Ok(do_test(&c, password.as_deref()))
+    Ok((c, password))
 }
 
 fn run_cmd(args: &[String]) -> Res<Value> {
     let sub = args.first().map(String::as_str).unwrap_or("");
     let arg = |i: usize| args.get(i).map(String::as_str).ok_or_else(|| "missing argument".to_string());
     // Before anything that can fail, so a request file never outlives the command.
-    let body = if matches!(sub, "save" | "test") { read_body(args)? } else { String::new() };
+    let body = if matches!(sub, "save" | "test" | "browse" | "add" | "setup-key" | "trust") { read_body(args)? } else { String::new() };
     // Changes hold this for the whole read-change-write.
-    let _lock = if matches!(sub, "save" | "delete" | "autostart") {
+    let _lock = if matches!(sub, "save" | "add" | "delete" | "autostart") {
         let dir = config_dir();
         private_dir(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         Some(lock_file(&dir.join(".lock")).map_err(|e| format!("cannot lock the config: {e}"))?)
@@ -1446,36 +1688,43 @@ fn run_cmd(args: &[String]) -> Res<Value> {
     let mut cfg = if matches!(sub, "log" | "deps") { Config::default() } else { load()? };
     match sub {
         "list" | "status" => {
-            Ok(json!({"ok": true, "connections": cfg.connections.iter().map(view).collect::<Vec<_>>()}))
+            Ok(json!({"ok": true, "connections": views(&cfg)}))
         }
         "mount" => {
-            let c = find(&cfg, arg(1)?)?.clone();
-            let res = do_mount(&c);
-            record_result(&c.id, &res);
-            res?;
-            Ok(json!({"ok": true, "connection": view(&c)}))
+            let c = find(&cfg, arg(1)?)?;
+            mount_and_remember(c)?;
+            Ok(json!({"ok": true, "connection": view(&cfg, &c.id)}))
         }
         "unmount" => {
-            let c = find(&cfg, arg(1)?)?.clone();
-            do_unmount(&c, args.get(2).map(String::as_str) == Some("--force"))?;
-            Ok(json!({"ok": true, "connection": view(&c)}))
+            let c = find(&cfg, arg(1)?)?;
+            unmount_and_forget(&cfg, c, args.get(2).map(String::as_str) == Some("--force"))?;
+            Ok(json!({"ok": true, "connection": view(&cfg, &c.id)}))
         }
         "remount" => {
-            let c = find(&cfg, arg(1)?)?.clone();
+            let c = find(&cfg, arg(1)?)?;
             if c.backend == "sshfs" {
-                fuse_detach(&mountpoint(&c), true); // a dead mount won't unmount normally
+                fuse_detach(&mountpoint(c), true); // a dead mount won't unmount normally
             }
-            let res = do_mount(&c);
-            record_result(&c.id, &res);
-            res?;
-            Ok(json!({"ok": true, "connection": view(&c)}))
+            mount_and_remember(c)?;
+            Ok(json!({"ok": true, "connection": view(&cfg, &c.id)}))
         }
+        "reconnect" => reconnect(&cfg, find(&cfg, arg(1)?)?),
+        "check" => Ok(cmd_check(&cfg, find(&cfg, arg(1)?)?)),
+        "browse" => browse::cmd_browse(&cfg, &body),
+        "add" => browse::cmd_add(&mut cfg, &body),
+        "setup-key" => ssh::cmd_setup_key(&cfg, &body),
+        "trust" => ssh::cmd_trust(&body),
+        "ssh" => ssh::cmd_terminal(find(&cfg, arg(1)?)?),
         "save" => cmd_save(&mut cfg, &body),
         "test" => cmd_test(&cfg, &body),
         "delete" => {
             let c = find(&cfg, arg(1)?)?.clone();
             // Don't forget a connection that is still mounted: its mount would be orphaned.
-            do_unmount(&c, false).map_err(|e| format!("{} is still mounted and couldn't be unmounted, so it wasn't deleted: {e}", c.name))?;
+            // One that others still use stays: they keep it, and the connection just leaves the list.
+            if mounted_with(&cfg, &c).is_empty() {
+                do_unmount(&c, false).map_err(|e| format!("{} is still mounted and couldn't be unmounted, so it wasn't deleted: {e}", c.name))?;
+            }
+            wanted::drop_ids(&[&c.id]);
             if c.backend == "sshfs" {
                 let _ = fs::remove_dir(mountpoint(&c)); // only succeeds when empty
             }
@@ -1531,7 +1780,7 @@ fn run_cmd(args: &[String]) -> Res<Value> {
             let text = lines[lines.len().saturating_sub(500)..].join("\n");
             Ok(json!({"ok": true, "path": p.to_string_lossy(), "text": text}))
         }
-        _ => Err("usage: mountsctl list|status|mount ID|unmount ID [--force]|remount ID|save [--body-file PATH]|test [--body-file PATH]|delete ID|log [clear]|autostart enable|disable ID|autostart-run|deps".into()),
+        _ => Err("usage: mountsctl list|status|mount ID|unmount ID [--force]|remount ID|reconnect ID|check ID|ssh ID|save|test|browse|add|setup-key|trust [--body-file PATH]|delete ID|log [clear]|autostart enable|disable ID|autostart-run|deps".into()),
     }
 }
 
@@ -1567,6 +1816,9 @@ fn deps() -> Value {
 }
 
 fn main() {
+    if let Ok(id) = std::env::var(ssh::ASKPASS_ID) {
+        return ssh::answer_askpass(&id);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run_cmd(&args) {
         Ok(v) => println!("{v}"),
@@ -1819,15 +2071,15 @@ mod tests {
     fn login_script_problems_are_named() {
         let raw = "the login works, but a login script on the server (usually ~/.bashrc) exits\nread: Connection reset by peer";
         assert!(classify(raw).unwrap().0.contains("login script"));
-        assert!(!retryable(&friendly(raw)));
+        assert!(kind_of(raw) != Kind::Network);
     }
 
     #[test]
     fn only_network_errors_are_retried() {
-        assert!(retryable(&friendly("No route to host")));
-        assert!(retryable(&friendly("Name or service not known")));
-        assert!(!retryable(&friendly("Permission denied (publickey,password)")));
-        assert!(!retryable(&friendly("read: Connection reset by peer")));
+        assert!(kind_of("No route to host") == Kind::Network);
+        assert!(kind_of("Name or service not known") == Kind::Network);
+        assert!(kind_of("Permission denied (publickey,password)") != Kind::Network);
+        assert!(kind_of("read: Connection reset by peer") != Kind::Network);
     }
 
     #[test]
@@ -1877,7 +2129,7 @@ mod tests {
     fn keyring_failures_are_named_and_retried() {
         let m = friendly("keyring lookup failed");
         assert!(m.contains("keyring"), "{m}");
-        assert!(retryable(&m));
+        assert!(kind_of("keyring lookup failed") == Kind::Keyring);
     }
 
     #[test]
@@ -1885,6 +2137,21 @@ mod tests {
         let f = describe_failure(&conn("nfs"), "Permission denied");
         assert!(f.message.starts_with("the NFS server refused"));
         assert!(f.fix.contains("insecure"));
+    }
+
+    #[test]
+    fn the_mount_list_is_matched_by_user_port_and_share() {
+        let mut c = conn("sftp");
+        (c.host, c.user, c.port, c.path) = ("nas".into(), "jo".into(), None, "/srv".into());
+        assert!(uri_matches(&c, "sftp://jo@nas/"));
+        assert!(uri_matches(&c, "sftp://jo@NAS:22/"));
+        assert!(!uri_matches(&c, "sftp://jo@nas:2222/"));
+        assert!(!uri_matches(&c, "sftp://root@nas/"));
+        assert!(!uri_matches(&c, "sftp://jo@nas2/"));
+        let mut c = conn("smb");
+        (c.host, c.user, c.port, c.path) = ("fd00::2".into(), "jo".into(), None, "My Files/a".into());
+        assert!(uri_matches(&c, "smb://WORK;jo@[fd00::2]/my%20files/"));
+        assert!(!uri_matches(&c, "smb://jo@[fd00::2]/other/"));
     }
 
     #[test]
@@ -1906,8 +2173,8 @@ mod tests {
 
     #[test]
     fn stat_alive_on_a_normal_folder() {
-        assert!(stat_alive(Path::new("/"), Duration::from_secs(2)));
-        assert!(stat_alive(Path::new("/no/such/folder"), Duration::from_secs(2)));
+        assert!(alive(Path::new("/"), Duration::from_secs(2)) == Alive::Yes);
+        assert!(alive(Path::new("/no/such/folder"), Duration::from_secs(2)) == Alive::Yes);
     }
 
     #[test]
@@ -1997,7 +2264,7 @@ mod tests {
     fn sshfs_network_errors_beat_its_trailing_reset() {
         for first in ["No route to host", "Connection timed out", "Network is unreachable"] {
             let raw = format!("ssh: connect to host h port 22: {first}\nread: Connection reset by peer");
-            assert!(retryable(&friendly(&raw)), "{raw}");
+            assert!(kind_of(&raw) == Kind::Network, "{raw}");
         }
     }
 

@@ -43,9 +43,18 @@ function onQuery(query)
             table.insert(rows, {
                 id = "toggle:" .. c.id,
                 title = `{verb} {c.name}`,
-                subtitle = `{c.uri} · {(shared.stateOf(snap, c))}`,
+                subtitle = `{c.uri} · {(shared.stateOf(snap, c))}` .. (verb == "Unmount" and shared.others(c) and ` · also unmounts {shared.others(c)}` or ""),
                 glyph = c.mounted and "plug-connected-x" or "plug-connected",
                 score = score,
+            })
+        end
+        if c.protocol == "sftp" and filter ~= "" and (filter:sub(1, 3) == "ssh" or score and not keyword) then
+            table.insert(rows, {
+                id = "ssh:" .. c.id,
+                title = `SSH to {c.name}`,
+                subtitle = `Open a terminal on {c.host}`,
+                glyph = "terminal-2",
+                score = score and score - 1 or 49,
             })
         end
     end
@@ -57,8 +66,8 @@ function onActivate(id)
         shared.open(false)
         return
     end
-    local conn = id:match("^toggle:(.+)$")
+    local action, conn = id:match("^(%a+):(.+)$")
     if conn then
-        shared.send("toggle", { id = conn })
+        shared.send(action, { id = conn })
     end
 end

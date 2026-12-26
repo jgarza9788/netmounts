@@ -8,7 +8,7 @@ here="$(cd "$(dirname "$0")/.." && pwd)"
 ctl="${MOUNTSCTL_BIN:-$here/bin/mountsctl}"   # set it to test a fresh build without touching bin/
 t="$(mktemp -d)"; trap 'rm -rf "$t"' EXIT
 mkdir -p "$t/bin"
-export MOUNTSCTL_CONFIG_DIR="$t/config" MOUNTSCTL_LOG_DIR="$t/log" MOUNTSCTL_NO_SYSTEMD=1 HOME="$t/home"
+export MOUNTSCTL_RUN_DIR="$t/run" MOUNTSCTL_CONFIG_DIR="$t/config" MOUNTSCTL_LOG_DIR="$t/log" MOUNTSCTL_NO_SYSTEMD=1 HOME="$t/home"
 mkdir -p "$HOME"
 # Fake notify-send: record every call instead of showing anything.
 cat > "$t/bin/notify-send" <<'N'
@@ -30,7 +30,7 @@ done
 for id in neg-sshfs neg-gio; do
   out="$("$ctl" mount "$id" 2>&1)"
   check "$id: mount fails with an error" '[[ "$out" == *\"error\"* ]]'
-  check "$id: error is readable (not raw tool output only)" '[[ "$out" == *refused* || "$out" == *"closed the connection"* || "$out" == *"can'"'"'t reach"* || "$out" == *"sshfs is not installed"* ]]'
+  check "$id: error is readable (not raw tool output only)" '[[ "$out" == *refused* || "$out" == *"closed the connection"* || "$out" == *"isn'"'"'t running there"* || "$out" == *"sshfs is not installed"* ]]'
 done
 
 logjson="$("$ctl" log)"
@@ -119,6 +119,26 @@ check "the request file is deleted" '[[ ! -e "$req" ]]'
 check "the password is in no file" '! grep -rqs hunter2 "$MOUNTSCTL_CONFIG_DIR" "$MOUNTSCTL_LOG_DIR"'
 (umask 077; echo 'not json' > "$req"); fctl save --body-file "$req" >/dev/null
 check "a bad request file is deleted too" '[[ ! -e "$req" ]]'
+
+# Browsing an SMB server lists its shares, and choosing some saves them.
+cat > "$fake/gio" <<'G'
+#!/usr/bin/env bash
+echo "$*" >> "$GIO_LOG"
+if [[ "$1" == list ]]; then printf 'media\t0\t(mountable)\nMy Files\t0\t(mountable)\nreadme\t1\t(regular)\n'; exit; fi
+[[ "$2" == -u ]] || cat > "$GIO_STDIN"
+G
+smb='{"name":"","protocol":"smb","host":"nas.invalid","user":"jo","backend":"gio","password":"pw"%s}'
+out="$(printf "$smb" ',"path":""' | fctl browse)"
+check "browse lists an SMB server's shares" '[[ "$out" == *"\"path\":\"media\""* && "$out" == *"\"path\":\"My Files\""* && "$out" != *readme* ]]'
+check "it logs in with user, domain and password" '[[ "$(cat "$GIO_STDIN")" == $'"'"'jo\n\npw'"'"' ]]'
+check "it unmounts what it mounted" 'tail -n1 "$GIO_LOG" | grep -q "mount -u"'
+out="$(printf "$smb" ',"folders":["media","My Files/a"]' | fctl add)"
+check "chosen shares are saved" '[[ "$out" == *"\"id\":\"media\""* && "$out" == *"\"id\":\"a\""* ]]'
+printf '#!/bin/sh\necho "/srv/media *"\n' > "$fake/showmount"; chmod +x "$fake/showmount"
+out="$(printf '{"name":"","protocol":"nfs","host":"nas.invalid","backend":"gio","path":""}' | fctl browse)"
+check "browse lists NFS exports" '[[ "$out" == *"\"path\":\"/srv/media\""* ]]'
+out="$("$ctl" ssh media 2>&1 </dev/null)"
+check "a terminal is only for SSH servers" '[[ "$out" == *"use SSH"* ]]'
 
 # Keyring failure: named as such, and no login is attempted without the password.
 cat > "$fake/secret-tool" <<'K'

@@ -50,6 +50,9 @@ deps=(
   "sshfs|sshfs|fuse-sshfs|optional|SFTP as a real folder in ~/Mounts"
   "fusermount3|fusermount3|fuse3|optional|unmounting sshfs"
   "notify-send|notify-send|libnotify|optional|notification after mounting at login"
+  "ip|ip|iproute|optional|noticing a lost network route"
+  "ping|ping|iputils|optional|telling a server that is off from a blocked port"
+  "showmount|showmount|nfs-utils|optional|listing NFS exports"
   "fuser|fuser|psmisc|optional|naming what keeps a mount busy"
   "icons|/usr/share/icons/Adwaita/index.theme|adwaita-icon-theme|optional|the window's icons"
 )
