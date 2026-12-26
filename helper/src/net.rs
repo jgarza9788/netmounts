@@ -291,16 +291,16 @@ mod tests {
 
     #[test]
     fn a_missing_local_route_is_noticed() {
-        let addrs = json!([{"ifname": "wlan0", "addr_info": [{"local": "192.168.1.185", "prefixlen": 24}]}]);
-        let via = json!([{"dst": "192.168.1.250", "gateway": "192.168.1.254", "dev": "wlan0"}]);
-        let direct = json!([{"dst": "192.168.1.250", "dev": "wlan0"}]);
-        let near = "192.168.1.250".parse().unwrap();
-        assert_eq!(lost_route(near, &via, &addrs), Some(LostRoute { net: "192.168.1.0/24".into(), dev: "wlan0".into(), src: "192.168.1.185".parse().unwrap() }));
+        let addrs = json!([{"ifname": "wlan0", "addr_info": [{"local": "192.168.7.185", "prefixlen": 24}]}]);
+        let via = json!([{"dst": "192.168.7.250", "gateway": "192.168.7.254", "dev": "wlan0"}]);
+        let direct = json!([{"dst": "192.168.7.250", "dev": "wlan0"}]);
+        let near = "192.168.7.250".parse().unwrap();
+        assert_eq!(lost_route(near, &via, &addrs), Some(LostRoute { net: "192.168.7.0/24".into(), dev: "wlan0".into(), src: "192.168.7.185".parse().unwrap() }));
         assert_eq!(lost_route(near, &direct, &addrs), None);
         // Another network is supposed to go through the router.
         assert_eq!(lost_route("1.1.1.1".parse().unwrap(), &via, &addrs), None);
         // A VPN's single address has no neighbours.
-        let vpn = json!([{"ifname": "wlan0", "addr_info": [{"local": "192.168.1.185", "prefixlen": 32}]}]);
+        let vpn = json!([{"ifname": "wlan0", "addr_info": [{"local": "192.168.7.185", "prefixlen": 32}]}]);
         assert_eq!(lost_route(near, &via, &vpn), None);
         assert_eq!(lost_route(near, &json!(null), &json!(null)), None);
     }
