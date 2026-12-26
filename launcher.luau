@@ -54,8 +54,7 @@ end
 
 function onActivate(id)
     if id == "panel" then
-        -- The launcher is itself a panel: open ours by name rather than toggling.
-        noctalia.runAsync({ "noctalia", "msg", "panel-open", shared.PANEL })
+        shared.open(false)
         return
     end
     local conn = id:match("^toggle:(.+)$")

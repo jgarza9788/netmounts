@@ -1,8 +1,12 @@
 # Net Mounts
 
-Manage your network mounts (SMB, SFTP/SSH, NFS) from a panel in [Noctalia](https://noctalia.dev). Save a connection
-once, then mount and unmount it with a click, open it in your file manager, or have it mount when you log in. Passwords
+Manage your network mounts (SMB, SFTP/SSH, NFS) from a window or a panel in
+[Noctalia](https://noctalia.dev). Save a connection once, then mount and unmount it with a click, open it in your file manager, or have it mount when you log in. Passwords
 live in your keyring, never in a config file.
+
+![The window, tiled like any other: saved connections with mount, unmount, open and a menu](screenshots/window.png)
+
+Or as a panel that floats above your windows:
 
 ![The panel: saved connections with mount, unmount, open, mount at login, edit, duplicate and delete](screenshots/list.png)
 
@@ -16,6 +20,15 @@ for and tested on Umbriel, but doesn't use anything specific to that compositor.
 | --- | --- |
 | ID | `jgarza/netmounts` |
 | Entries | Panel: `panel`, bar widget: `widget`, launcher provider: `/mnt`, service: `service` |
+
+## Window or panel
+
+By default Net Mounts opens as a **window**. It is a normal application window (GTK 4), so your compositor tiles, scrolls
+and moves it like any other, and it follows Noctalia's GTK colors as they change. Noctalia panels are overlays and can't
+do that. If you prefer the overlay, set **Open as** to **Panel** in the plugin's settings. Both do the same things.
+
+The window needs `gtk4`, `libadwaita` and `python3-gobject`; without them the panel opens instead. The window's app id is
+`io.github.jgarza9788.netmounts`, for window rules. `./setup.sh --desktop` adds it to your application list.
 
 ## What it does
 
@@ -49,6 +62,7 @@ cd ~/.local/share/noctalia-plugins/netmounts
 | Needed for | Fedora package |
 | --- | --- |
 | everything | `glib2` (`gio`), `libsecret` (`secret-tool`), `gvfs`, `xdg-utils` (`xdg-open`) |
+| the window | `gtk4`, `libadwaita`, `python3-gobject` |
 | SMB shares | `gvfs-smb` |
 | NFS exports | `gvfs-nfs` |
 | the sshfs backend | `fuse-sshfs`, `fuse3` |
@@ -70,7 +84,7 @@ your login manager (PAM); see your keyring's documentation.
 
 ## Use
 
-Open the panel in any of these ways:
+Open it in any of these ways:
 
 - Add the **Net Mounts** widget (`jgarza/netmounts:widget`) to your bar in Settings and click it. Middle click refreshes.
 - Search the launcher for `mounts`, `nas`, `smb` or a connection's name, or type `/mnt`. Choosing a connection mounts or
@@ -78,8 +92,12 @@ Open the panel in any of these ways:
 - Bind a key. For Umbriel, in the keybinds section of `~/.config/umbriel/config.toml`:
 
   ```toml
-  "Mod+Shift+M" = "spawn noctalia msg panel-toggle jgarza/netmounts:panel"
+  "Mod+Shift+M" = "spawn noctalia msg plugin jgarza/netmounts:service all show"
   ```
+
+  To always open the panel, use `noctalia msg panel-toggle jgarza/netmounts:panel`.
+
+Keys in the window: `Ctrl+N` new connection, `Ctrl+L` log, `Ctrl+R` refresh, `Ctrl+F` search, `Ctrl+W` close.
 
 Keys in the panel: `n` new connection, `l` log, `r` refresh, `Ctrl+F` search, `q` or `Esc` close. Letters go to a text
 box while one has the focus. If you close the panel with a half-filled form, it is still there next time, without the
@@ -107,6 +125,7 @@ export needs the `insecure` option in `/etc/exports`.
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
+| `open_with` | select | `window` | What the bar icon, launcher and `show` open: `window` or `panel` (plugin setting) |
 | `poll_interval` | int | `15` | Seconds between checks while the panel is closed (plugin setting) |
 | `show_count` | bool | `true` | Show the number of mounted connections (widget) |
 | `hide_when_empty` | bool | `false` | Hide the icon until a connection is saved (widget) |
@@ -125,7 +144,7 @@ export needs the `insecure` option in `/etc/exports`.
 
 ## How it works
 
-The Luau entries only show state. `service.luau` runs `bin/mountsctl`, a small Rust program (source in `helper/`) that
+The Luau entries and the window (`bin/netmounts-window`, Python) only show state. `service.luau` runs `bin/mountsctl`, a small Rust program (source in `helper/`) that
 handles the config, keyring, `gio`, `sshfs` and systemd, and prints JSON. You can use it directly:
 
 ```sh
@@ -135,8 +154,8 @@ bin/mountsctl log             # the log; `log clear` starts a new one
 bin/mountsctl deps            # which tools are installed
 ```
 
-A password you type goes to `mountsctl` in a file only you can read, in `$XDG_RUNTIME_DIR` (kept in memory, not on disk).
-`mountsctl` deletes it as it reads it. It is never part of a command line.
+The window sends a password you type to `mountsctl` through a pipe. The panel can't, so it uses a file only you can read, in `$XDG_RUNTIME_DIR` (kept in memory, not on disk).
+`mountsctl` deletes that file as it reads it. A password is never part of a command line.
 
 Tests: `cd helper && cargo test`, then `tests/negative.sh`, which runs `mountsctl` in a sandbox with fake tools.
 

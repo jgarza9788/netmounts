@@ -433,7 +433,9 @@ end
 -- noctalia msg plugin jgarza/netmounts:service all mount nas
 function onIpc(name, payload)
     local id = noctalia.string.trim(payload or "")
-    if name == "mount_all" or name == "unmount_all" or name == "refresh" then
+    if name == "show" then
+        shared.open(false)
+    elseif name == "mount_all" or name == "unmount_all" or name == "refresh" then
         dispatch({ action = name })
     elseif name == "mount" or name == "unmount" or name == "toggle" or name == "open" then
         dispatch({ action = name, id = id })

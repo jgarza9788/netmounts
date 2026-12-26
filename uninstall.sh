@@ -159,6 +159,12 @@ if [[ -d "$mount_root" ]]; then
   else echo "  skipped."; fi
 else echo "  not present."; fi
 
+desktop="${XDG_DATA_HOME:-$HOME/.local/share}/applications/io.github.jgarza9788.netmounts.desktop"
+if [[ -f "$desktop" ]]; then
+  step "Application list entry"
+  if ask "Delete $desktop?"; then do_it rm -f "$desktop"; echo "  done."; else echo "  skipped."; fi
+fi
+
 clean_build
 
 echo

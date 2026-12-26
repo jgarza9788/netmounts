@@ -4,6 +4,12 @@
       "label": "Refresh every (seconds)",
       "description": "How often the state of your connections is checked while the panel is closed."
     },
+    "open_with": {
+      "label": "Open as",
+      "description": "What the bar icon and the launcher open. A window is tiled with your other windows; a panel floats above them.",
+      "window": "Window",
+      "panel": "Panel"
+    },
     "show_count": {
       "label": "Show count",
       "description": "Show how many connections are mounted next to the icon."

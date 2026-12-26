@@ -1,7 +1,7 @@
 --!nonstrict
 -- Bar widget: an icon with the number of mounted connections. Dimmed when nothing is
--- mounted, in the error color when a connection failed. Click opens the panel, middle
--- click refreshes.
+-- mounted, in the error color when a connection failed. Click opens Net Mounts (window
+-- or panel, see the open_with setting), middle click refreshes.
 
 local shared = require("./shared.luau")
 
@@ -59,7 +59,7 @@ function onConfigChanged()
 end
 
 function onClick()
-    noctalia.togglePanel(shared.PANEL)
+    shared.open(true)
 end
 
 function onMiddleClick()

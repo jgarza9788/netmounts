@@ -1,17 +1,18 @@
 # Net Mounts: saved SMB, SFTP and NFS connections for Noctalia v5.
 # The service runs bin/mountsctl (Rust, source in helper/) and publishes what it
 # learns; the panel, the bar widget and the launcher provider only show that state
-# and send commands.
+# and send commands. bin/netmounts-window is a separate GTK window that does the same
+# as the panel, for people who want it tiled with their other windows.
 
 id = "jgarza/netmounts"
 name = "Net Mounts"
-version = "1.0.0"
+version = "1.1.0"
 plugin_api = 55
 author = "jgarza"
 license = "MIT"
 icon = "server-2"
 description = "Manage network mounts (SMB, SFTP, NFS): one-click mount, mount at login, passwords in the keyring."
-dependencies = ["gio", "secret-tool", "xdg-open"]
+dependencies = ["gio", "secret-tool", "xdg-open", "python3"]
 tags = ["bar", "panel", "launcher", "service", "network", "system", "utility"]
 
 [[setting]]
@@ -23,6 +24,17 @@ default = 15
 min = 5
 max = 300
 step = 5
+
+[[setting]]
+key = "open_with"
+type = "select"
+label_key = "settings.open_with.label"
+description_key = "settings.open_with.description"
+default = "window"
+options = [
+    { value = "window", label_key = "settings.open_with.window" },
+    { value = "panel", label_key = "settings.open_with.panel" },
+]
 
 [[service]]
 id = "service"

@@ -25,6 +25,19 @@ function shared.send(action, extra)
     noctalia.state.set("nm.cmd", noctalia.json.encode(cmd))
 end
 
+-- Show Net Mounts, as a window or as the panel. The window falls back to the panel by
+-- itself when GTK's Python bindings are missing.
+function shared.open(toggle)
+    if noctalia.getConfig("open_with") ~= "panel" then
+        noctalia.runAsync({ (noctalia.pluginDir() or ".") .. "/bin/netmounts-window" })
+    elseif toggle then
+        noctalia.togglePanel(shared.PANEL)
+    else
+        -- From the launcher, itself a panel: open ours by name rather than toggling.
+        noctalia.runAsync({ "noctalia", "msg", "panel-open", shared.PANEL })
+    end
+end
+
 function shared.decode(encoded)
     local value = type(encoded) == "string" and noctalia.json.decode(encoded) or nil
     return type(value) == "table" and value or nil
