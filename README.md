@@ -47,40 +47,61 @@ The window needs `gtk4`, `libadwaita` and `python3-gobject`; without them the pa
 
 ```sh
 git clone https://github.com/jgarza9788/netmounts ~/.local/share/noctalia-plugins/netmounts
-noctalia msg plugins source add local path ~/.local/share/noctalia-plugins   # skip if you already have this source
-noctalia msg plugins enable jgarza/netmounts
+~/.local/share/noctalia-plugins/netmounts/setup.sh --install
 ```
 
-Then check what is missing:
+Run it as your normal user, inside your Noctalia session. It asks for sudo only to install packages, and it:
 
-```sh
-cd ~/.local/share/noctalia-plugins/netmounts
-./setup.sh              # only checks
-./setup.sh --install    # installs missing packages with dnf (asks for sudo)
-```
+1. installs the missing packages with `dnf`
+2. sets up a keyring for your passwords, if you don't have one (see [Keyring](#keyring))
+3. adds the plugin to Noctalia and enables it
+4. adds Net Mounts to your application list
+
+Then add the **Net Mounts** widget to your bar in Noctalia's Settings.
+
+| Command | What it does |
+| --- | --- |
+| `./setup.sh` | only checks, and lists what is missing |
+| `./setup.sh --install --dry-run` | shows the commands without running them |
+| `./setup.sh --install --yes` | doesn't wait for dnf's confirmation |
+| `./setup.sh --desktop` | only adds the application entry |
+
+It is safe to run again: it skips what is already done.
 
 | Needed for | Fedora package |
 | --- | --- |
-| everything | `glib2` (`gio`), `libsecret` (`secret-tool`), `gvfs`, `xdg-utils` (`xdg-open`) |
-| the window | `gtk4`, `libadwaita`, `python3-gobject` |
+| everything | `glib2` (`gio`), `libsecret` (`secret-tool`), `gvfs`, `openssh-clients`, `xdg-utils`, `python3` |
+| the window | `gtk4`, `libadwaita`, `python3-gobject-base`, `adwaita-icon-theme` |
+| saved passwords | a keyring: `oo7-daemon`, `pam_oo7` and `gcr3`, or one you already have |
 | SMB shares | `gvfs-smb` |
 | NFS exports | `gvfs-nfs` |
 | the sshfs backend | `fuse-sshfs`, `fuse3` |
 | the notification after login | `libnotify` |
 | naming what keeps a mount busy | `psmisc` |
 
+On other distributions, setup prints the package names for you to install, then does the rest when you run it again.
+
 A prebuilt `bin/mountsctl` (x86_64) is included. To build it yourself (needs Rust), run `./build.sh`.
 
 ### Keyring
 
-Passwords need a running Secret Service, such as gnome-keyring, KWallet or oo7. Full desktops start one for you; a
-compositor on its own may not, and the panel then says that no keyring service is running. SFTP with SSH keys, SMB guest
-access and NFS work without one.
+Passwords need a running Secret Service, such as oo7, gnome-keyring or KWallet. Full desktops start one for you; a
+compositor on its own may not. If there is none, `setup.sh --install` sets up [oo7](https://github.com/linux-credentials/oo7):
+`oo7-daemon` (the keyring), `pam_oo7` (unlocks it at login) and `gcr3` (its password window). A keyring you already have
+is left alone. SFTP with SSH keys, SMB guest access and NFS work without one.
 
-To see whether you have one: `busctl --user list | grep org.freedesktop.secrets`
+**When you are asked to choose a keyring password, use your login password.** Only then can the keyring unlock by itself
+when you log in, which **Mount at login** needs to read a stored password. Logging in with a fingerprint or automatically
+gives it no password, so it stays locked until you type it.
 
-For **Mount at login** to use a stored password, the keyring must also be unlocked when you log in. That is set up in
-your login manager (PAM); see your keyring's documentation.
+Unlocking is done by your login manager (PAM). Fedora's greetd is ready for it once `pam_oo7` is installed. If setup
+says yours isn't, add these lines at the end of the `auth` and `session` parts of its file in `/etc/pam.d`. Setup never
+edits that file for you, because a mistake there can lock you out.
+
+```
+-auth     optional  pam_oo7.so
+-session  optional  pam_oo7.so auto_start
+```
 
 ## Use
 
@@ -157,7 +178,7 @@ bin/mountsctl deps            # which tools are installed
 The window sends a password you type to `mountsctl` through a pipe. The panel can't, so it uses a file only you can read, in `$XDG_RUNTIME_DIR` (kept in memory, not on disk).
 `mountsctl` deletes that file as it reads it. A password is never part of a command line.
 
-Tests: `cd helper && cargo test`, then `tests/negative.sh`, which runs `mountsctl` in a sandbox with fake tools.
+Tests: `cd helper && cargo test`, then `tests/negative.sh`, which runs `mountsctl` in a sandbox with fake tools, and `tests/setup.sh`, which does the same for `setup.sh`.
 
 ### Verifying the prebuilt binary
 
