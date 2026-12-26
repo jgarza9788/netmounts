@@ -410,15 +410,15 @@ local function connectionCard(c)
             end,
         }))
     end
+    if c.mounted and not c.stale then
+        table.insert(actions, button({ key = "open", glyph = "folder-open", text = "Open", enabled = not busy, onClick = send("open") }))
+    end
     if c.protocol == "sftp" then
         table.insert(actions, button({ key = "ssh", glyph = "terminal-2", text = "SSH", tooltip = "Open a terminal on the server",
             onClick = send("ssh") }))
     end
     if c.lost then
         table.insert(actions, button({ key = "stop", text = "Stop", tooltip = "Stop trying to reconnect", enabled = not busy, onClick = send("unmount") }))
-    end
-    if c.mounted and not c.stale then
-        table.insert(actions, button({ key = "open", glyph = "folder-open", text = "Open", enabled = not busy, onClick = send("open") }))
     end
     -- Connections to one server share a mount, so unmounting one takes the others along.
     local others = c.mounted and not c.stale and shared.others(c) or nil

@@ -867,6 +867,9 @@ class Window(Adw.ApplicationWindow):
                 lambda: self.run(c, "force"))))
         if c["mounted"] and not c["stale"]:
             buttons.append(plain_button(icon="folder-open-symbolic", tooltip="Open", clicked=lambda: self.open_mount(c)))
+        if c["protocol"] == "sftp":
+            buttons.append(plain_button(icon="utilities-terminal-symbolic", tooltip="Open a terminal on the server (SSH)",
+                                        clicked=lambda: self.open_ssh(c)))
         if c["lost"]:
             buttons.append(plain_button("Stop", tooltip="Stop trying to reconnect", clicked=lambda: self.run(c, "unmount")))
         verb = "remount" if c["stale"] else "unmount" if c["mounted"] else "mount"
@@ -891,17 +894,13 @@ class Window(Adw.ApplicationWindow):
             action.connect("activate", lambda *_: call())
             group.add_action(action)
             menu.append(text, "row." + name)
-            if icon == "":
-                button = Gtk.Button(label="SSH", tooltip_text=text)
-            elif state is None:
+            if state is None:
                 button = Gtk.Button(icon_name=icon, tooltip_text=text)
             else:
                 button = Gtk.ToggleButton(label=text, css_classes=["nm-login"])  # pressed while it is on
             button.set_action_name("row." + name)
             wide.append(button)
 
-        if c["protocol"] == "sftp":
-            add("Open a terminal on the server (SSH)", "ssh", "", lambda: self.open_ssh(c))
         add("Mount at login", "login", None, lambda: ctl(
             ["autostart", "disable" if c["autostart"] else "enable", c["id"]],
             lambda r: (r.get("error") and self.toast(r["error"]), self.after_change())), c["autostart"])
