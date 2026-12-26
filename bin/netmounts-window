@@ -345,7 +345,7 @@ class Window(Adw.ApplicationWindow):
         self.deps, self.list_error, self.loaded, self.drawn = {}, "", False, None
         self.listing = self.list_again = False
 
-        self.search = Gtk.SearchEntry(placeholder_text="Search name, host, user, path, state", margin_start=12, margin_end=12, margin_bottom=6)
+        self.search = Gtk.SearchEntry(placeholder_text="Search name, host, user, path, state", hexpand=True)
         self.search.connect("search-changed", lambda *_: self.draw())
         self.banner = Adw.Banner(use_markup=False)
         self.box = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, valign=Gtk.Align.START,
@@ -361,14 +361,28 @@ class Window(Adw.ApplicationWindow):
         header = Adw.HeaderBar()
         self.title = Adw.WindowTitle(title="Net Mounts")
         header.set_title_widget(self.title)
-        header.pack_start(plain_button(icon="list-add-symbolic", tooltip="New connection (Ctrl+N)", clicked=lambda: self.open_form()))
-        menu = Gio.Menu()
-        for text, action in (("Mount all", "mount-all"), ("Unmount all", "unmount-all"), ("Log", "log"), ("Refresh", "refresh")):
-            menu.append(text, "win." + action)
-        header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, tooltip_text="Menu"))
+        # The search box, with the everyday actions next to it. In a narrow tile they are icons only.
+        tools = Gtk.Box(spacing=6, margin_start=12, margin_end=12, margin_bottom=6)
+        tools.append(self.search)
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 760sp"))
+        for text, icon, action, tooltip in (
+            ("New", "list-add-symbolic", "new", "New connection (Ctrl+N)"),
+            ("Mount all", "folder-remote-symbolic", "mount-all", "Mount all"),
+            ("Unmount all", "media-eject-symbolic", "unmount-all", "Unmount all"),
+            ("Log", "text-x-generic-symbolic", "log", "What failed and how to fix it (Ctrl+L)"),
+            ("", "view-refresh-symbolic", "refresh", "Refresh (Ctrl+R)"),
+        ):
+            content = Adw.ButtonContent(icon_name=icon, label=text)
+            button = Gtk.Button(child=content, action_name="win." + action, tooltip_text=tooltip)
+            if action == "new":
+                button.add_css_class("suggested-action")
+            if text:
+                narrow.add_setter(content, "label", "")
+            tools.append(button)
+        self.add_breakpoint(narrow)
         view = Adw.ToolbarView(content=self.stack)
         view.add_top_bar(header)
-        view.add_top_bar(self.search)
+        view.add_top_bar(tools)
         view.add_top_bar(self.banner)
         self.nav = Adw.NavigationView()
         self.home = Adw.NavigationPage(title="Net Mounts", child=view)
