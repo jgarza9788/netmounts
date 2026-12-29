@@ -398,7 +398,7 @@ local function connectionCard(c)
     end
 
     local actions = {}
-    if snap.force[c.id] then
+    if c.mounted and (snap.force[c.id] or c.stale) then
         table.insert(actions, button({
             key = "force", text = isArmed("force" .. c.id) and "Really force?" or "Force unmount",
             variant = "destructive", enabled = not busy,

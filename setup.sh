@@ -51,6 +51,7 @@ deps=(
   "fusermount3|fusermount3|fuse3|optional|unmounting sshfs"
   "notify-send|notify-send|libnotify|optional|notification after mounting at login"
   "ip|ip|iproute|optional|noticing a lost network route"
+  "ss|ss|iproute|optional|noticing a share that stopped answering"
   "ping|ping|iputils|optional|telling a server that is off from a blocked port"
   "showmount|showmount|nfs-utils|optional|listing NFS exports"
   "icons|/usr/share/icons/Adwaita/index.theme|adwaita-icon-theme|optional|the window's icons"

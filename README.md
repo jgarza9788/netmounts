@@ -48,6 +48,8 @@ The window needs `gtk4`, `libadwaita` and `python3-gobject-base`; without them t
   and what to do. It can tell a server that is off from a closed port, a frozen server, or a fault on this computer.
 - **A log with fixes**: every failure is recorded with the problem, what to do about it, and the raw output.
 - **Busy mounts**: a failed unmount names what is using the folder and offers **Force unmount**.
+- **Notices a frozen share**: when a server stops answering while its share is in use, the share says so
+  instead of freezing Net Mounts too. **Remount** replaces it once the server is back.
 
 ![Why? names the step that fails and how to fix it](screenshots/why.png)
 
@@ -103,7 +105,7 @@ It is safe to run again: it skips what is already done.
 | NFS exports | `gvfs-nfs` |
 | the sshfs backend | `fuse-sshfs`, `fuse3` |
 | the notification after login | `libnotify` |
-| finding out why a server can't be reached | `iproute`, `iputils` |
+| finding out why a server can't be reached, and noticing frozen shares | `iproute`, `iputils` |
 | browsing NFS exports | `nfs-utils` |
 
 On other distributions, setup prints the package names for you to install, then does the rest when you run it again.
@@ -224,9 +226,11 @@ Tests, none of which touch your own mounts, keys or servers:
 - `cd helper && cargo test`
 - `tests/negative.sh`: failures, passwords and config, with fake tools
 - `tests/keyring.sh`: mounting at login while the keyring is still locked, with fake tools
-- `tests/stuck.sh`: unmounting a share that stopped answering, with a FUSE folder that never answers
+- `tests/stuck.sh`: shares that stopped answering, with FUSE folders that never answer and a cut connection, in a sandbox
 - `tests/setup.sh`: `setup.sh`, with fake tools
 - `tests/sftp.sh`: the real `gio` against a throwaway SFTP server, in a sandbox (needs `bwrap` and Python's `asyncssh`)
+
+GitHub runs all but the last one on every push.
 
 ### Verifying the prebuilt binary
 

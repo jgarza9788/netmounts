@@ -76,6 +76,11 @@ function shared.errorOf(snap, c)
     return shared.text(snap.errors and snap.errors[c.id]) or shared.text(c.last_error)
 end
 
+-- Should Force unmount be offered after this reply? The helpers before 1.3.3 only say it in words.
+function shared.canForce(r)
+    return r.error ~= nil and (r.can_force == true or r.can_force == nil and r.error:find(" is in use", 1, true) ~= nil) or nil
+end
+
 -- What is happening with a connection right now: text and color.
 function shared.stateOf(snap, c)
     local busy = snap.busy and snap.busy[c.id]

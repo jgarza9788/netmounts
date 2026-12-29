@@ -17,7 +17,7 @@ local snap = {
     connections = {},
     busy = {}, -- id -> what is running, as shown in the row
     errors = {}, -- id -> message of the last failed action
-    force = {}, -- id -> true when an unmount failed because the mount is in use
+    force = {}, -- id -> true when an unmount failed and forcing it could work
     listError = "",
     deps = nil,
     loaded = false,
@@ -231,9 +231,7 @@ local function run(c, verb, finished)
     runLong(args, function(r)
         snap.busy[c.id] = nil
         snap.errors[c.id] = r.error
-        if r.error and verb == "unmount" and r.error:find(" is in use", 1, true) then
-            snap.force[c.id] = true
-        end
+        snap.force[c.id] = shared.canForce(r)
         publish()
         refresh()
         if finished then
@@ -386,9 +384,9 @@ function actions.delete(cmd)
             report(r.error, true)
         else
             snap.errors[c.id] = nil
-            snap.force[c.id] = nil
             report(`{c.name} deleted`)
         end
+        snap.force[c.id] = shared.canForce(r)
         publish()
         refresh()
     end)

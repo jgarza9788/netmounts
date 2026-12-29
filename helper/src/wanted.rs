@@ -17,12 +17,15 @@ pub struct Entry {
 
 type Entries = HashMap<String, Entry>;
 
-fn path() -> PathBuf {
+pub fn run_dir() -> PathBuf {
     let var = |name| std::env::var(name).ok().filter(|d| !d.is_empty()).map(PathBuf::from);
     var("MOUNTSCTL_RUN_DIR")
         .or_else(|| var("XDG_RUNTIME_DIR").map(|d| d.join("netmounts")))
         .unwrap_or_else(|| log_path().with_file_name(""))
-        .join("wanted.json")
+}
+
+fn path() -> PathBuf {
+    run_dir().join("wanted.json")
 }
 
 fn now() -> u64 {

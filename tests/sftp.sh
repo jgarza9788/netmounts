@@ -7,7 +7,7 @@ set -u
 here="$(cd "$(dirname "$0")/.." && pwd)"
 if [[ "${1:-}" != inside ]]; then
   "${PYTHON:=python3}" -c 'import asyncssh' 2>/dev/null || { echo "skipped: needs asyncssh (pip install asyncssh in a venv, then PYTHON=...)"; exit 0; }
-  t="$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/nm.XXXX")"  # short: ssh puts a socket in here; trap 'rm -rf "${t:?}"' EXIT
+  t="$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/nm.XXXX")"; trap 'rm -rf "${t:?}"' EXIT  # a short path: ssh puts a socket in here
   mkdir -p "$t"/{ssh,run,files/{BB00/{images,Torrents},BB01,etc},home,bin,keys}; chmod 700 "$t/ssh" "$t/run"
   echo hi > "$t/files/readme.txt"
   real="$(getent passwd "$(id -u)" | cut -d: -f6)/.ssh"

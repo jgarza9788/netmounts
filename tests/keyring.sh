@@ -42,4 +42,23 @@ check "it mounts once the keyring is unlocked" 'grep -q "/secret" "$t/gio"'
 check "one turned off during the wait is left alone" '! grep -q "/gone" "$t/gio" "$t/out"'
 check "both are reported as mounted" 'grep -q "2 mounted at login" "$t/notify"'
 check "waiting logs no errors" '! grep -q ERROR "$t/log/mounts.log"'
+
+# Errors about a locked keyring: said once however often it retries, and gone when it is unlocked.
+rm "$t/unlocked"; : > "$t/log/mounts.log"; rm -rf "$t/gvfs"; mkdir "$t/gvfs"
+error() { "$ctl" list | python3 -c 'import json,sys
+print(next(c["last_error"] for c in json.load(sys.stdin)["connections"] if c["id"]=="secret"))'; }
+"$ctl" mount secret >/dev/null
+check "a locked keyring is reported" '[[ "$(error)" == *"may be locked"* ]]'
+touch "$t/unlocked"
+check "the report goes away once it is unlocked" '[[ "$(error)" == None ]]'
+fake secret-tool <<'E'
+exit 1
+E
+out="$("$ctl" mount secret)"
+check "a password that is missing isn't blamed on a locked keyring" '[[ "$out" == *"has no password for this connection"* && "$(error)" == *"has no password"* ]]'
+fake busctl <<'E'
+exit 1
+E
+: > "$t/log/mounts.log"; timeout 8 "$ctl" autostart-run >/dev/null
+check "retries don't repeat the same error in the log" '(( $(grep -c "ERROR.*secret" "$t/log/mounts.log") == 1 ))'
 echo; if ((fails)); then echo "$fails check(s) failed"; cat "$t/out" "$t/gio" "$t/log/mounts.log"; exit 1; fi; echo "all keyring checks passed"

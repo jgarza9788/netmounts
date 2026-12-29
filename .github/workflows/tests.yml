@@ -1,0 +1,38 @@
+name: tests
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' helper/rust-toolchain.toml)" --profile minimal
+      - name: Tools the tests use
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dbus-daemon gvfs gvfs-backends libglib2.0-bin
+          # tests/stuck.sh makes its own user namespace, which Ubuntu restricts.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo chmod 666 /dev/fuse
+      - name: Unit tests
+        run: cd helper && cargo test --locked
+      - name: Build
+        run: cd helper && cargo build --release --locked
+      - name: Script tests
+        run: |
+          export MOUNTSCTL_BIN="$PWD/helper/target/release/mountsctl"
+          fails=0
+          for t in setup keyring stuck; do echo "== $t"; "tests/$t.sh" | tee "/tmp/$t.log"; (( PIPESTATUS[0] == 0 )) || fails=1; done
+          ! grep -H '^skipped' /tmp/*.log || fails=1
+          echo "== negative"; dbus-run-session -- tests/negative.sh || fails=1
+          exit $fails

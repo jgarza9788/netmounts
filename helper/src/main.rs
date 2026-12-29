@@ -18,9 +18,12 @@ use std::os::unix::process::CommandExt;
 use std::time::{Duration, Instant};
 
 mod browse;
+mod health;
 mod net;
 mod ssh;
 mod wanted;
+
+use health::{alive, Alive};
 
 const SERVICE: &str = "jgarza.netmounts";
 const UNIT_NAME: &str = "jgarza-netmounts-autostart.service";
@@ -429,16 +432,15 @@ const MAX_CONFIG: u64 = 1 << 20;
 const MAX_ENTRIES: usize = 100_000;
 
 /// The optional listing gets this long. A stalled share must not hold up the test or the
-/// cleanup of its temporary mount, so the read runs on a worker we stop waiting for.
+/// cleanup of its temporary mount.
 const COUNT_DEADLINE: Duration = Duration::from_secs(3);
 
 fn count_capped(dir: &Path) -> Option<usize> {
-    count_capped_within(dir, COUNT_DEADLINE)
+    health::count(dir, COUNT_DEADLINE)
 }
 
-/// Run `work` on a worker thread and wait at most `deadline` for its answer. A worker stuck in
-/// an uninterruptible read is abandoned: the helper is a short-lived process and the caller
-/// detaches the mount lazily afterwards.
+/// Run `work` on a worker thread and wait at most `deadline` for its answer. Not for looking
+/// at a share: a thread frozen there would keep this process from ever ending (see health.rs).
 fn bounded<T: Send + 'static>(deadline: Duration, work: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
@@ -448,12 +450,6 @@ fn bounded<T: Send + 'static>(deadline: Duration, work: impl FnOnce() -> Option<
         })
         .ok()?;
     rx.recv_timeout(deadline).ok().flatten()
-}
-
-/// Count entries of `dir` (up to MAX_ENTRIES), giving up after `deadline`.
-fn count_capped_within(dir: &Path, deadline: Duration) -> Option<usize> {
-    let dir = dir.to_path_buf();
-    bounded(deadline, move || fs::read_dir(&dir).ok().map(|rd| rd.take(MAX_ENTRIES).count()))
 }
 
 /// SIGKILL a whole process group (the child led it, see `run_with`). Only used on timeout:
@@ -594,6 +590,7 @@ fn secret_store(c: &Connection, password: &str) -> Res<()> {
 }
 
 const HOST_KEY: &str = "the server's SSH host key isn't trusted yet, or it has changed";
+const NO_PASSWORD: &str = "the keyring has no password for this connection";
 const NO_KEYRING: &str = "no keyring service is running";
 const NO_KEYRING_FIX: &str = "Start one: install and enable gnome-keyring, KWallet or oo7-daemon (see \"Keyring\" in the README), then try again.";
 
@@ -608,13 +605,20 @@ fn secret_lookup(c: &Connection) -> Res<Option<String>> {
     if !c.has_password {
         return Ok(None);
     }
-    let o = run("secret-tool", &sv(&["lookup", "service", SERVICE, "id", &c.id]), None, 30);
-    let password = o.stdout.strip_suffix('\n').unwrap_or(&o.stdout);
-    if o.ok && !password.is_empty() {
-        Ok(Some(password.to_string()))
-    } else {
-        Err(format!("keyring lookup failed {}", o.text).trim().to_string())
+    let lookup = || {
+        let o = run("secret-tool", &sv(&["lookup", "service", SERVICE, "id", &c.id]), None, 30);
+        let password = o.stdout.strip_suffix('\n').unwrap_or(&o.stdout);
+        if o.ok && !password.is_empty() { Ok(password.to_string()) } else { Err(o.text) }
+    };
+    let failed = match lookup() {
+        Ok(p) => return Ok(Some(p)),
+        Err(e) => e,
+    };
+    // Unlocked and still nothing: it isn't there. Look once more, as it may have been unlocked just now.
+    if keyring_locked() == Some(false) {
+        return lookup().map(Some).map_err(|e| format!("{NO_PASSWORD} {e}").trim().to_string());
     }
+    Err(format!("keyring lookup failed {failed}").trim().to_string())
 }
 
 /// Is the keyring locked? Asks without making it show a password window. None: can't tell.
@@ -686,21 +690,6 @@ fn mounted_path(c: &Connection) -> Option<String> {
     mounted_at(c).map(|root| local_path(c, &root))
 }
 
-/// Is this folder answering? A dead FUSE mount fails with ENOTCONN, or just hangs.
-fn alive(path: &Path, wait: Duration) -> Alive {
-    const ENOTCONN: i32 = 107;
-    let p = path.to_path_buf();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(fs::metadata(&p).err().and_then(|e| e.raw_os_error()));
-    });
-    match rx.recv_timeout(wait) {
-        Ok(Some(ENOTCONN)) => Alive::Dead,
-        Ok(_) => Alive::Yes,
-        Err(_) => Alive::Hanging,
-    }
-}
-
 /// The same mount seen twice: GVfs mounts a whole server (or share), so connections to
 /// different folders of it come and go together.
 fn shares_mount(a: &Connection, b: &Connection) -> bool {
@@ -722,25 +711,32 @@ fn mounted_with<'a>(cfg: &'a Config, c: &Connection) -> Vec<&'a Connection> {
         .collect()
 }
 
-#[derive(PartialEq, Clone, Copy)]
-enum Alive {
-    Yes,
-    /// The connection is gone for good.
-    Dead,
-    /// No answer yet; sshfs may still recover by itself.
-    Hanging,
-}
-
 fn views(cfg: &Config) -> Vec<Value> {
     let wanted = wanted::read();
     let errors = last_errors();
     let roots: Vec<Option<String>> = cfg.connections.iter().map(mounted_at).collect();
+    let gio_mounted = cfg.connections.iter().zip(&roots).any(|(c, r)| c.backend == "gio" && r.is_some());
+    let frozen = if gio_mounted { health::frozen_connections() } else { Vec::new() };
+    // Side by side: each frozen folder takes the whole wait.
+    let health: Vec<Alive> = std::thread::scope(|s| {
+        let frozen = &frozen;
+        let checks: Vec<_> = cfg.connections.iter().zip(&roots).map(|(c, root)| s.spawn(move || match (root, c.backend.as_str()) {
+            (None, _) => Alive::Yes,
+            (_, "sshfs") => alive(&mountpoint(c), Duration::from_secs(2)),
+            _ if frozen.iter().any(|f| health::belongs_to(f, c)) => Alive::Hanging,
+            _ => Alive::Yes,
+        })).collect();
+        checks.into_iter().map(|t| t.join().unwrap_or(Alive::Yes)).collect()
+    });
+    // "The keyring is locked" is old news once it is unlocked.
+    let unlocked = std::cell::OnceCell::new();
+    let outdated = |e: &String| kind_of(e) == Kind::Keyring && *unlocked.get_or_init(|| keyring_locked() == Some(false));
     cfg.connections
         .iter()
         .zip(&roots)
-        .map(|(c, root)| {
+        .zip(health)
+        .map(|((c, root), alive)| {
             let at = root.as_ref().map(|r| local_path(c, r));
-            let alive = if c.backend == "sshfs" && at.is_some() { alive(&mountpoint(c), Duration::from_secs(2)) } else { Alive::Yes };
             let others: Vec<&str> = cfg.connections.iter().zip(&roots)
                 .filter(|(x, r)| c.backend == "gio" && x.id != c.id && x.backend == "gio" && root.is_some() && *r == root
                     && (root.as_deref() != Some("") || shares_mount(x, c)))
@@ -759,7 +755,7 @@ fn views(cfg: &Config) -> Vec<Value> {
                 m.insert("uri".into(), json!(uri(c)));
                 m.insert("mounted".into(), json!(at.is_some()));
                 m.insert("stale".into(), json!(alive != Alive::Yes));
-                m.insert("last_error".into(), json!(if at.is_some() { None } else { errors.get(&c.id) }));
+                m.insert("last_error".into(), json!(if at.is_some() { None } else { errors.get(&c.id).filter(|e| !outdated(e)) }));
                 // It was mounted and dropped by itself; `waiting` says why it isn't back yet.
                 m.insert("lost".into(), json!(want.is_some() && (at.is_none() || alive == Alive::Dead)));
                 // One connection per host is tried at a time, so its reason holds for the others.
@@ -792,6 +788,8 @@ fn classify(raw: &str) -> Option<(&'static str, &'static str)> {
          "On the server, check /etc/ssh/sshd_config has a 'Subsystem sftp' line (e.g. Subsystem sftp internal-sftp) and restart sshd.")
     } else if l.contains("keyring lookup failed") && no_keyring(raw) {
         (NO_KEYRING, NO_KEYRING_FIX)
+    } else if raw.contains(NO_PASSWORD) {
+        (NO_PASSWORD, "Edit the connection, enter the password again and save. If you use another keyring app now, the password may still be in the old one.")
     } else if has(&["keyring lookup failed"]) {
         ("couldn't read the stored password from the keyring — it may be locked",
          "Unlock the keyring (it normally unlocks at login) and mount again. If the password is gone, Edit the connection and enter it again.")
@@ -982,7 +980,12 @@ fn fail(c: &Connection, action: &str, raw: &str) -> Failure {
     let who = format!("{} ({})", c.name, uri(c));
     let checked: Vec<&str> = f.steps.iter().map(|s| s.text.as_str()).collect();
     let raw = if checked.is_empty() { raw.trim().to_string() } else { format!("{}\nChecked: {}", raw.trim(), checked.join("; ")) };
-    log_event("ERROR", &who, action, &f.problem, &f.fix, &raw);
+    // Mounting at login retries for minutes: one entry says it, until the reason changes.
+    static LOGGED: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
+    let last = LOGGED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(format!("{action} {who}"), f.problem.clone());
+    if last.as_ref() != Some(&f.problem) {
+        log_event("ERROR", &who, action, &f.problem, &f.fix, &raw);
+    }
     f
 }
 
@@ -1107,9 +1110,32 @@ fn reconnect(cfg: &Config, c: &Connection) -> Res<Value> {
     }
 }
 
+/// Replace a mount that stopped answering by a new one.
+fn remount(c: &Connection) -> Result<(), StillMounted> {
+    let plain = |message| StillMounted { message, can_force: false };
+    if c.backend == "sshfs" {
+        fuse_detach(&mountpoint(c), true); // a dead mount won't unmount normally
+    } else if let Some(root) = mounted_at(c) {
+        // Without its server there is nothing to go back to, and the old mount may still recover.
+        let r = net::probe(c);
+        if r.reach != net::Reach::Ok {
+            return Err(StillMounted { message: format!("can't remount yet: {}", r.problem), can_force: true });
+        }
+        // Programs with files open there would get errors, so that is the user's decision.
+        let in_use = !root.is_empty() && !users_of(Path::new(&root)).is_empty();
+        if let Err(e) = do_unmount(c, false) {
+            if in_use {
+                return Err(e);
+            }
+            do_unmount(c, true)?;
+        }
+    }
+    mount_and_remember(c).map_err(plain)
+}
+
 /// Unmount because the user asked. Connections that share the mount go with it, so none of
 /// them may be reconnected behind the user's back.
-fn unmount_and_forget(cfg: &Config, c: &Connection, force: bool) -> Res<()> {
+fn unmount_and_forget(cfg: &Config, c: &Connection, force: bool) -> Result<(), StillMounted> {
     let mut ids = vec![c.id.as_str()];
     if mounted_at(c).is_some() {
         ids.extend(mounted_with(cfg, c).iter().map(|x| x.id.as_str()));
@@ -1125,10 +1151,13 @@ fn unmount_and_forget(cfg: &Config, c: &Connection, force: bool) -> Res<()> {
 fn cmd_check(cfg: &Config, c: &Connection) -> Value {
     let r = net::probe(c);
     let last = last_errors().remove(&c.id);
-    let mounted = mounted_at(c).is_some();
+    let now = view(cfg, &c.id);
+    let mounted = now["mounted"] == json!(true);
     let mut host_key = None;
     let (problem, fix) = if r.reach != net::Reach::Ok {
         (r.problem.clone(), r.fix.clone())
+    } else if mounted && now["stale"] == json!(true) {
+        ("the server answers, but this mount is stuck".to_string(), "Use Remount to replace it. Files that were being written may be incomplete.".to_string())
     } else if mounted {
         (String::new(), "It is mounted and the server answers.".to_string())
     } else {
@@ -1145,7 +1174,7 @@ fn cmd_check(cfg: &Config, c: &Connection) -> Value {
             }
         }
     };
-    json!({"ok": true, "connection": view(cfg, &c.id), "steps": r.steps_json(), "problem": problem, "fix": fix, "host_key": host_key})
+    json!({"ok": true, "connection": now, "steps": r.steps_json(), "problem": problem, "fix": fix, "host_key": host_key})
 }
 
 /// The refusal for an SSH server this computer has never met. If the server can't be reached
@@ -1343,8 +1372,26 @@ fn users_of(root: &Path) -> Vec<String> {
     names
 }
 
-/// Log a failed unmount and say what to do about it. The UI offers Force unmount when the
-/// message has " is in use" in it.
+/// An unmount that failed.
+struct StillMounted {
+    message: String,
+    /// Force unmount hasn't been tried yet, so the UI should offer it.
+    can_force: bool,
+}
+
+impl StillMounted {
+    fn reply(self) -> Value {
+        json!({"error": self.message, "can_force": self.can_force})
+    }
+}
+
+impl From<StillMounted> for String {
+    fn from(s: StillMounted) -> String {
+        s.message
+    }
+}
+
+/// Log a failed unmount and say what to do about it.
 fn unmount_fail(c: &Connection, raw: &str) -> String {
     let low = raw.to_lowercase();
     if !low.contains("busy") && !low.contains("timed out after") {
@@ -1367,7 +1414,11 @@ fn unmount_fail(c: &Connection, raw: &str) -> String {
 }
 
 /// `force`: detach even with files open; programs using it get errors.
-fn do_unmount(c: &Connection, force: bool) -> Res<()> {
+fn do_unmount(c: &Connection, force: bool) -> Result<(), StillMounted> {
+    detach(c, force).map_err(|message| StillMounted { message, can_force: !force })
+}
+
+fn detach(c: &Connection, force: bool) -> Res<()> {
     if mounted_at(c).is_none() {
         return Ok(());
     }
@@ -1750,15 +1801,16 @@ fn run_cmd(args: &[String]) -> Res<Value> {
         }
         "unmount" => {
             let c = find(&cfg, arg(1)?)?;
-            unmount_and_forget(&cfg, c, args.get(2).map(String::as_str) == Some("--force"))?;
+            if let Err(e) = unmount_and_forget(&cfg, c, args.get(2).map(String::as_str) == Some("--force")) {
+                return Ok(e.reply());
+            }
             Ok(json!({"ok": true, "connection": view(&cfg, &c.id)}))
         }
         "remount" => {
             let c = find(&cfg, arg(1)?)?;
-            if c.backend == "sshfs" {
-                fuse_detach(&mountpoint(c), true); // a dead mount won't unmount normally
+            if let Err(e) = remount(c) {
+                return Ok(e.reply());
             }
-            mount_and_remember(c)?;
             Ok(json!({"ok": true, "connection": view(&cfg, &c.id)}))
         }
         "reconnect" => reconnect(&cfg, find(&cfg, arg(1)?)?),
@@ -1775,7 +1827,10 @@ fn run_cmd(args: &[String]) -> Res<Value> {
             // Don't forget a connection that is still mounted: its mount would be orphaned.
             // One that others still use stays: they keep it, and the connection just leaves the list.
             if mounted_with(&cfg, &c).is_empty() {
-                do_unmount(&c, false).map_err(|e| format!("{} is still mounted and couldn't be unmounted, so it wasn't deleted: {e}", c.name))?;
+                if let Err(e) = do_unmount(&c, false) {
+                    let message = format!("{} is still mounted and couldn't be unmounted, so it wasn't deleted: {}", c.name, e.message);
+                    return Ok(StillMounted { message, ..e }.reply());
+                }
             }
             wanted::drop_ids(&[&c.id]);
             if c.backend == "sshfs" {
@@ -1874,7 +1929,12 @@ fn main() {
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run_cmd(&args) {
-        Ok(v) => println!("{v}"),
+        Ok(v) => {
+            println!("{v}");
+            if v.get("error").is_some() {
+                std::process::exit(1);
+            }
+        }
         Err(e) => {
             println!("{}", json!({"error": e}));
             std::process::exit(1);
@@ -1938,19 +1998,6 @@ mod tests {
         });
         assert_eq!(r, None);
         assert!(start.elapsed() < Duration::from_secs(2), "must not wait for the worker");
-    }
-
-    #[test]
-    fn count_capped_counts_and_tolerates_missing_dirs() {
-        let d = std::env::temp_dir().join(format!("mounts-count-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        for i in 0..3 {
-            fs::write(d.join(format!("f{i}")), b"").unwrap();
-        }
-        assert_eq!(count_capped_within(&d, Duration::from_secs(2)), Some(3));
-        let _ = fs::remove_dir_all(&d);
-        assert_eq!(count_capped_within(&d, Duration::from_secs(2)), None);
     }
 
     use super::*;
@@ -2186,6 +2233,14 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_password_is_not_called_a_locked_keyring() {
+        let f = describe_failure(&conn("sftp"), NO_PASSWORD);
+        assert_eq!(f.problem, NO_PASSWORD);
+        assert!(f.kind == Kind::Other, "waiting won't bring it back");
+        assert!(describe_failure(&conn("sftp"), &f.message).problem == NO_PASSWORD);
+    }
+
+    #[test]
     fn nfs_refusal_is_not_called_a_password_problem() {
         let f = describe_failure(&conn("nfs"), "Permission denied");
         assert!(f.message.starts_with("the NFS server refused"));
@@ -2235,12 +2290,6 @@ mod tests {
     fn login_retries_last_about_two_minutes() {
         let total: u64 = RETRY_DELAYS.iter().sum();
         assert!((100..=150).contains(&total));
-    }
-
-    #[test]
-    fn stat_alive_on_a_normal_folder() {
-        assert!(alive(Path::new("/"), Duration::from_secs(2)) == Alive::Yes);
-        assert!(alive(Path::new("/no/such/folder"), Duration::from_secs(2)) == Alive::Yes);
     }
 
     #[test]
