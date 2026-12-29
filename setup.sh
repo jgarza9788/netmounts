@@ -53,7 +53,6 @@ deps=(
   "ip|ip|iproute|optional|noticing a lost network route"
   "ping|ping|iputils|optional|telling a server that is off from a blocked port"
   "showmount|showmount|nfs-utils|optional|listing NFS exports"
-  "fuser|fuser|psmisc|optional|naming what keeps a mount busy"
   "icons|/usr/share/icons/Adwaita/index.theme|adwaita-icon-theme|optional|the window's icons"
 )
 missing=()

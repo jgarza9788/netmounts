@@ -39,7 +39,7 @@ The window needs `gtk4`, `libadwaita` and `python3-gobject-base`; without them t
   checks that the server answers, so a server that is off costs no login attempts. What you unmount in Net Mounts stays
   unmounted, and **Stop** ends the attempts.
 - **Mounts at login**: a systemd user service mounts the connections you chose. A server that is off at login is mounted
-  once it is back.
+  once it is back, and a locked keyring is waited for.
 - **Mount all and Unmount all**, with one login per host at a time, so a server doesn't block you for too many logins.
 
 **Know what is wrong**
@@ -103,7 +103,6 @@ It is safe to run again: it skips what is already done.
 | NFS exports | `gvfs-nfs` |
 | the sshfs backend | `fuse-sshfs`, `fuse3` |
 | the notification after login | `libnotify` |
-| naming what keeps a mount busy | `psmisc` |
 | finding out why a server can't be reached | `iproute`, `iputils` |
 | browsing NFS exports | `nfs-utils` |
 
@@ -224,6 +223,8 @@ Tests, none of which touch your own mounts, keys or servers:
 
 - `cd helper && cargo test`
 - `tests/negative.sh`: failures, passwords and config, with fake tools
+- `tests/keyring.sh`: mounting at login while the keyring is still locked, with fake tools
+- `tests/stuck.sh`: unmounting a share that stopped answering, with a FUSE folder that never answers
 - `tests/setup.sh`: `setup.sh`, with fake tools
 - `tests/sftp.sh`: the real `gio` against a throwaway SFTP server, in a sandbox (needs `bwrap` and Python's `asyncssh`)
 

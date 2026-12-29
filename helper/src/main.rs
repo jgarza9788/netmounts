@@ -530,7 +530,13 @@ fn run_with(mut cmd: Command, prog: &str, stdin: Option<&str>, hold_stdin: bool,
             Ok(None) if start.elapsed() > Duration::from_secs(secs) => {
                 kill_group(child.id());
                 let _ = child.kill();
-                let _ = child.wait();
+                // Reap it, but don't insist: a process stuck on a dead share can't be killed.
+                for _ in 0..20 {
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
                 break None;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(80)),
@@ -608,6 +614,17 @@ fn secret_lookup(c: &Connection) -> Res<Option<String>> {
         Ok(Some(password.to_string()))
     } else {
         Err(format!("keyring lookup failed {}", o.text).trim().to_string())
+    }
+}
+
+/// Is the keyring locked? Asks without making it show a password window. None: can't tell.
+fn keyring_locked() -> Option<bool> {
+    let o = run("busctl", &sv(&["--user", "get-property", "org.freedesktop.secrets", "/org/freedesktop/secrets/aliases/default",
+        "org.freedesktop.Secret.Collection", "Locked"]), None, 5);
+    match o.stdout.trim() {
+        "b true" => Some(true),
+        "b false" => Some(false),
+        _ => None,
     }
 }
 
@@ -782,7 +799,7 @@ fn classify(raw: &str) -> Option<(&'static str, &'static str)> {
         // Before the auth and not-found checks. Not a bare "fuse": that also matches "refused".
         ("FUSE isn't usable (check that /dev/fuse exists and fuse3 is installed)",
          "Install fuse3 and sshfs (Fedora: sudo dnf install fuse3 fuse-sshfs) and make sure /dev/fuse exists. A reboot may be needed after installing.")
-    } else if has(&["host key verification failed", "remote host identification has changed", "identity of the remote"]) {
+    } else if has(&["host key verification failed", "remote host identification has changed", "identity of the remote", "identity verification failed"]) {
         // Before the auth check: ssh's changed-key warning also mentions password authentication.
         (HOST_KEY,
          "First connection: run ssh USER@HOST once in a terminal and check the fingerprint before accepting it. \
@@ -1304,36 +1321,49 @@ fn explain_sshfs_reset(c: &Connection, raw: &str, password: Option<&str>) -> Str
     format!("{why}\n{raw}")
 }
 
-/// Program names from `fuser -vm` output, leaving out the kernel's own "mount" line.
-fn parse_fuser(text: &str) -> Vec<String> {
-    let mut names: Vec<String> = text
-        .lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            let pid = f.len().checked_sub(3).and_then(|i| f.get(i))?;
-            pid.parse::<u32>().ok().map(|_| f[f.len() - 1].to_string())
+/// Names of the programs that have something open under `root`. Reads only /proc: tools that
+/// look at the folder itself (fuser, lsof) freeze for good when the server stops answering.
+fn users_of(root: &Path) -> Vec<String> {
+    let inside = |link: PathBuf| fs::read_link(link).is_ok_and(|to| to.starts_with(root));
+    let mut names: Vec<String> = fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()))
+        .map(|e| e.path())
+        .filter(|p| {
+            inside(p.join("cwd")) || inside(p.join("root"))
+                || fs::read_dir(p.join("fd")).is_ok_and(|fds| fds.flatten().any(|fd| inside(fd.path())))
         })
+        .filter_map(|p| fs::read_to_string(p.join("comm")).ok())
+        .map(|n| n.trim().to_string())
         .collect();
     names.sort();
     names.dedup();
     names
 }
 
+/// Log a failed unmount and say what to do about it. The UI offers Force unmount when the
+/// message has " is in use" in it.
 fn unmount_fail(c: &Connection, raw: &str) -> String {
-    let fix = "Close anything using the folder (file manager, terminal cd'd into it, running programs), then try again, or use Force unmount.";
-    log_event("ERROR", &c.name, "unmount", "could not unmount", fix, raw);
-    if !raw.to_lowercase().contains("busy") {
+    let low = raw.to_lowercase();
+    if !low.contains("busy") && !low.contains("timed out after") {
+        log_event("ERROR", &c.name, "unmount", "could not unmount", "Try again, or use Force unmount.", raw);
         return raw.to_string();
     }
-    let users = mounted_at(c)
-        .filter(|p| !p.is_empty())
-        .map(|p| parse_fuser(&run("fuser", &sv(&["-vm", &p]), None, 10).text))
-        .unwrap_or_default();
-    if users.is_empty() {
-        format!("{} is in use — close what's using it, or Force unmount", c.name)
+    let users = mounted_at(c).filter(|p| !p.is_empty()).map(|p| users_of(Path::new(&p))).unwrap_or_default();
+    let (problem, todo, fix) = if !users.is_empty() {
+        (format!("is in use by {}", users.join(", ")), "close it, or Force unmount",
+         "Close those programs (or leave the folder in them), then try again, or use Force unmount.")
+    } else if net::probe(c).reach != net::Reach::Ok {
+        ("is in use, but its server stopped answering".to_string(), "Force unmount",
+         "Use Force unmount, and mount again once the server answers. Files that were being written may be incomplete.")
     } else {
-        format!("{} is in use by {} — close it, or Force unmount", c.name, users.join(", "))
-    }
+        ("is in use".to_string(), "close what's using it, or Force unmount",
+         "Close anything using the folder (file manager, terminal cd'd into it, running programs), then try again, or use Force unmount.")
+    };
+    log_event("ERROR", &c.name, "unmount", &format!("could not unmount: it {problem}"), fix, raw);
+    format!("{} {problem} — {todo}", c.name)
 }
 
 /// `force`: detach even with files open; programs using it get errors.
@@ -1386,7 +1416,7 @@ fn systemd_quote(s: &str) -> String {
 fn unit_text(exe: &str) -> String {
     format!(
         "[Unit]\nDescription=Mount saved network shares (Net Mounts)\nAfter=graphical-session.target\n\n\
-         [Service]\nType=oneshot\nRemainAfterExit=yes\nKillMode=process\nExecStart={} autostart-run\n\n[Install]\nWantedBy=default.target\n",
+         [Service]\nType=exec\nRemainAfterExit=yes\nKillMode=process\nExecStart={} autostart-run\n\n[Install]\nWantedBy=default.target\n",
         systemd_quote(exe)
     )
 }
@@ -1401,7 +1431,12 @@ fn sync_unit(cfg: &Config) -> Res<()> {
             .and_then(|p| p.canonicalize())
             .map_err(|e| e.to_string())?;
         fs::create_dir_all(unit.parent().unwrap()).map_err(|e| e.to_string())?;
-        fs::write(&unit, unit_text(&exe.to_string_lossy())).map_err(|e| e.to_string())?;
+        let text = unit_text(&exe.to_string_lossy());
+        if fs::read_to_string(&unit).is_ok_and(|now| now == text)
+            && run("systemctl", &sv(&["--user", "--quiet", "is-enabled", UNIT_NAME]), None, 30).ok {
+            return Ok(());
+        }
+        fs::write(&unit, text).map_err(|e| e.to_string())?;
         let _ = run("systemctl", &sv(&["--user", "daemon-reload"]), None, 30);
         let o = run("systemctl", &sv(&["--user", "enable", UNIT_NAME]), None, 30);
         if !o.ok {
@@ -1450,6 +1485,22 @@ fn mount_with_retries(c: &Connection) -> Res<()> {
     last
 }
 
+/// Mount one connection at login. With lingering on, this starts at boot, maybe hours before
+/// anyone logs in and unlocks the keyring, so a stored password is waited for without limit.
+/// None: the user deleted it or turned "mount at login" off during the wait.
+fn mount_at_login(c: &Connection) -> Option<Res<()>> {
+    if c.has_password && keyring_locked() == Some(true) {
+        while keyring_locked() == Some(true) {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    }
+    // Read again: an earlier connection on this host may have waited for a long time.
+    match load() {
+        Ok(cfg) => cfg.connections.iter().find(|x| x.id == c.id && x.autostart).map(mount_with_retries),
+        Err(_) => Some(mount_with_retries(c)),
+    }
+}
+
 /// Indexes of `hosts`, grouped so that equal hosts (any case) are together.
 fn group_by_host(hosts: &[&str]) -> Vec<Vec<usize>> {
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
@@ -1466,27 +1517,29 @@ fn group_by_host(hosts: &[&str]) -> Vec<Vec<usize>> {
 /// Hosts run in parallel so a dead one can't hold up the rest. Connections to the same
 /// host run one after another: logging in all at once can get this machine blocked.
 fn autostart_run(cfg: &Config) -> Value {
-    let wanted: Vec<&Connection> = cfg.connections.iter().filter(|c| c.autostart).collect();
+    let _ = sync_unit(cfg); // an older version may have written it
+    let mut wanted: Vec<&Connection> = cfg.connections.iter().filter(|c| c.autostart).collect();
+    wanted.sort_by_key(|c| c.has_password); // the ones that don't need the keyring go first
     let hosts: Vec<&str> = wanted.iter().map(|c| c.host.as_str()).collect();
-    let mut outcomes: Vec<Option<Res<()>>> = wanted.iter().map(|_| None).collect();
+    let mut outcomes: Vec<Option<Res<()>>> = wanted.iter().map(|_| Some(Err("not tried".to_string()))).collect();
     std::thread::scope(|s| {
         let wanted = &wanted;
         let workers: Vec<_> = group_by_host(&hosts)
             .into_iter()
-            .map(|group| s.spawn(move || group.into_iter().map(|i| (i, mount_with_retries(wanted[i]))).collect::<Vec<_>>()))
+            .map(|group| s.spawn(move || group.into_iter().map(|i| (i, mount_at_login(wanted[i]))).collect::<Vec<_>>()))
             .collect();
         for w in workers {
             for (i, res) in w.join().unwrap_or_default() {
-                outcomes[i] = Some(res);
+                outcomes[i] = res;
             }
         }
     });
     let results: Vec<Value> = wanted
         .iter()
         .zip(outcomes)
-        .map(|(c, res)| {
-            let res = res.unwrap_or_else(|| Err("not tried".to_string()));
-            json!({"id": c.id, "name": c.name, "ok": res.is_ok(), "error": res.err()})
+        .filter_map(|(c, res)| {
+            let res = res?;
+            Some(json!({"id": c.id, "name": c.name, "ok": res.is_ok(), "error": res.err()}))
         })
         .collect();
     notify_autostart(&results);
@@ -2155,9 +2208,22 @@ mod tests {
     }
 
     #[test]
-    fn fuser_output_gives_program_names() {
-        let text = "                     USER        PID ACCESS COMMAND\n/m:                  root     kernel mount /m\n                     j      834 ..c.. zsh\n                     j      900 F.... nvim\n                     j      901 ..c.. zsh\n";
-        assert_eq!(parse_fuser(text), ["nvim", "zsh"]);
+    fn programs_using_a_folder_are_named() {
+        let d = private_temp_dir("users").unwrap().canonicalize().unwrap();
+        let (share, sibling) = (d.join("share"), d.join("share2"));
+        fs::create_dir_all(share.join("sub")).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        let mut a = Command::new("sleep").arg("30").current_dir(share.join("sub")).spawn().unwrap();
+        let found = (users_of(&share), users_of(&sibling));
+        let _ = (a.kill(), a.wait());
+        let _ = fs::remove_dir_all(&d);
+        assert_eq!(found, (vec!["sleep".to_string()], vec![]));
+    }
+
+    #[test]
+    fn gios_identity_question_is_a_host_key_problem() {
+        let f = describe_failure(&conn("sftp"), "Identity Verification Failed\nVerifying the identity of “h” failed");
+        assert!(f.untrusted_host_key());
     }
 
     #[test]
@@ -2281,9 +2347,10 @@ mod tests {
     fn unit_has_exe() {
         let u = unit_text("/x/mountsctl");
         assert!(u.contains("ExecStart=\"/x/mountsctl\" autostart-run"));
-        // sshfs daemonizes inside the unit's cgroup; don't kill it when the oneshot exits.
+        // sshfs daemonizes inside the unit's cgroup; don't kill it when mountsctl exits.
         assert!(u.contains("KillMode=process"));
         assert!(u.contains("RemainAfterExit=yes"));
+        assert!(u.contains("Type=exec"), "a oneshot would hold up default.target while waiting for the keyring");
         assert!(!u.contains("network-online"), "not available to user services");
     }
 

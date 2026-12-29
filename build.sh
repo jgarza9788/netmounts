@@ -8,6 +8,6 @@ cd "$here/helper"
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$here" log -1 --format=%ct 2>/dev/null || echo 0)}"
 RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~ --remap-path-prefix=$here=." cargo build --release --locked
 mkdir -p ../bin
-cp target/release/mountsctl ../bin/mountsctl
+cp --remove-destination target/release/mountsctl ../bin/mountsctl # a running one can't be overwritten
 echo "built $(realpath ../bin/mountsctl)"
 sha256sum ../bin/mountsctl
