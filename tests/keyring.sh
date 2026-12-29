@@ -25,7 +25,8 @@ E
 
 fails=0
 check() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; fails=$((fails+1)); fi; }
-save() { printf '{"name":"%s","protocol":"smb","host":"127.0.0.1","user":"%s","path":"%s","backend":"gio","autostart":true%s}' "$1" "$2" "$1" "$3" | "$ctl" save >/dev/null; }
+port=$((20000 + RANDOM % 20000))
+save() { printf '{"name":"%s","protocol":"smb","port":'$port',"host":"127.0.0.1","user":"%s","path":"%s","backend":"gio","autostart":true%s}' "$1" "$2" "$1" "$3" | "$ctl" save >/dev/null; }
 save secret jo ',"password":"pw"'
 save gone jo ',"password":"pw"'
 save open "" ',"guest":true'
@@ -34,6 +35,10 @@ save open "" ',"guest":true'
 sleep 2
 check "a connection without a password doesn't wait" 'grep -q "/open" "$t/gio"'
 check "one with a password waits" '! grep -q "/secret" "$t/gio" && kill -0 $pid'
+check "the app says what they are waiting for" '"$ctl" list | grep -q "\"last_error\":\"the keyring is locked, so this is mounted when you unlock it"'
+python3 -c 'import socket,time
+s=socket.create_server(("127.0.0.1",'$port')); time.sleep(4)' & sleep .5
+check "Why? says so too, not that mounting should work" '"$ctl" check secret | grep -q "\"problem\":\"the server answers, but the keyring"'
 "$ctl" autostart disable gone >/dev/null
 sleep 3
 touch "$t/unlocked"

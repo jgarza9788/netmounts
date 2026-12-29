@@ -70,7 +70,7 @@ cat > "$fake/gio" <<'G'
 #!/usr/bin/env bash
 echo "$*" >> "$GIO_LOG"
 [[ "$1 $2" == "mount -u" ]] && exit 0
-cat > "$GIO_STDIN"
+printf 'Password: '; IFS= read -r a; printf '%s\n' "$a" > "$GIO_STDIN"
 if [[ -n "${GIO_OUT:-}" ]]; then echo "$GIO_OUT"; exit 1; fi
 G
 cat > "$fake/secret-tool" <<'K'
@@ -125,12 +125,14 @@ cat > "$fake/gio" <<'G'
 #!/usr/bin/env bash
 echo "$*" >> "$GIO_LOG"
 if [[ "$1" == list ]]; then printf 'media\t0\t(mountable)\nMy Files\t0\t(mountable)\nreadme\t1\t(regular)\n'; exit; fi
-[[ "$2" == -u ]] || cat > "$GIO_STDIN"
+[[ "$2" == -u ]] && exit
+for q in "Domain [SAMBA]" Password; do printf '%s: ' "$q"; IFS= read -r a; echo "$q=$a" >> "$GIO_STDIN"; done   # as gio asks when the address has the user
 G
+: > "$GIO_STDIN"
 smb='{"name":"","protocol":"smb","host":"nas.invalid","user":"jo","backend":"gio","password":"pw"%s}'
 out="$(printf "$smb" ',"path":""' | fctl browse)"
 check "browse lists an SMB server's shares" '[[ "$out" == *"\"path\":\"media\""* && "$out" == *"\"path\":\"My Files\""* && "$out" != *readme* ]]'
-check "it logs in with user, domain and password" '[[ "$(cat "$GIO_STDIN")" == $'"'"'jo\n\npw'"'"' ]]'
+check "it answers what gio asks" '[[ "$(cat "$GIO_STDIN")" == $'"'"'Domain [SAMBA]=\nPassword=pw'"'"' ]]'
 check "it unmounts what it mounted" 'tail -n1 "$GIO_LOG" | grep -q "mount -u"'
 out="$(printf "$smb" ',"folders":["media","My Files/a"]' | fctl add)"
 check "chosen shares are saved" '[[ "$out" == *"\"id\":\"media\""* && "$out" == *"\"id\":\"a\""* ]]'

@@ -469,11 +469,40 @@ fn run(prog: &str, args: &[String], stdin: Option<&str>, secs: u64) -> Out {
 }
 
 /// `run` for a prepared command. `hold_stdin` keeps stdin open until the command ends.
-fn run_with(mut cmd: Command, prog: &str, stdin: Option<&str>, hold_stdin: bool, secs: u64) -> Out {
+fn run_with(cmd: Command, prog: &str, stdin: Option<&str>, hold_stdin: bool, secs: u64) -> Out {
+    run_answering(cmd, prog, stdin, hold_stdin, None, secs)
+}
+
+/// The login gio asks for. It leaves out what the address already says, and which questions
+/// remain differs per protocol and server, so each is answered as it comes.
+struct Answers {
+    user: Option<String>,
+    domain: Option<String>,
+    password: Option<String>,
+}
+
+impl Answers {
+    /// The answer to a line like "Domain [WORKGROUP]: ". Each is given once: asking again means
+    /// it was refused, and repeating it would only count as more failed logins.
+    fn to(&mut self, question: &str) -> Option<String> {
+        let q = question.trim_start();
+        if q.starts_with("User") {
+            self.user.take()
+        } else if q.starts_with("Domain") {
+            self.domain.take()
+        } else if q.starts_with("Password") {
+            self.password.take()
+        } else {
+            None
+        }
+    }
+}
+
+fn run_answering(mut cmd: Command, prog: &str, stdin: Option<&str>, hold_stdin: bool, mut answers: Option<Answers>, secs: u64) -> Out {
     // classify() reads English output; C.UTF-8 keeps non-ASCII arguments intact.
     cmd.env("LC_ALL", "C.UTF-8")
         .env_remove("LANGUAGE")
-        .stdin(if stdin.is_some() || hold_stdin { Stdio::piped() } else { Stdio::null() })
+        .stdin(if stdin.is_some() || hold_stdin || answers.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // Own process group, so a timeout can take down the whole tree, not just the child.
@@ -482,6 +511,7 @@ fn run_with(mut cmd: Command, prog: &str, stdin: Option<&str>, hold_stdin: bool,
         Ok(c) => c,
         Err(e) => return Out { ok: false, text: format!("cannot run {prog}: {e}"), stdout: String::new(), stderr: String::new(), timed_out: false },
     };
+    let mut replies = if answers.is_some() { child.stdin.take() } else { None };
     let held = if hold_stdin { child.stdin.take() } else { None };
     if let (Some(data), Some(mut si)) = (stdin, child.stdin.take()) {
         let _ = si.write_all(data.as_bytes());
@@ -498,13 +528,30 @@ fn run_with(mut cmd: Command, prog: &str, stdin: Option<&str>, hold_stdin: bool,
         let Some(mut pipe) = pipe else { continue };
         let tx = tx.clone();
         let truncated = truncated.clone();
+        let mut talk = if is_out { answers.take().zip(replies.take()) } else { None };
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             let mut sent = 0usize;
+            let mut asked = Vec::new(); // the unfinished line, which may be a question
             loop {
                 match pipe.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        if let Some((answers, pipe)) = &mut talk {
+                            asked.extend_from_slice(&buf[..n]);
+                            if let Some(end) = asked.iter().rposition(|b| *b == b'\n') {
+                                asked.drain(..=end);
+                            }
+                            if asked.ends_with(b": ") {
+                                let answer = answers.to(&String::from_utf8_lossy(&asked));
+                                asked.clear();
+                                // No answer: closing the pipe makes it give up instead of waiting.
+                                if !answer.is_some_and(|a| pipe.write_all(format!("{a}\n").as_bytes()).is_ok()) {
+                                    talk = None;
+                                }
+                            }
+                            asked.truncate(4096);
+                        }
                         let keep = n.min(MAX_CAPTURE - sent);
                         if keep > 0 {
                             sent += keep;
@@ -590,6 +637,8 @@ fn secret_store(c: &Connection, password: &str) -> Res<()> {
 }
 
 const HOST_KEY: &str = "the server's SSH host key isn't trusted yet, or it has changed";
+const WAITING: &str = "the keyring is locked, so this is mounted when you unlock it";
+const UNLOCK: &str = "The keyring opens by itself when you log in with your password. After a fingerprint or automatic login, open your keyring app and unlock it there.";
 const NO_PASSWORD: &str = "the keyring has no password for this connection";
 const NO_KEYRING: &str = "no keyring service is running";
 const NO_KEYRING_FIX: &str = "Start one: install and enable gnome-keyring, KWallet or oo7-daemon (see \"Keyring\" in the README), then try again.";
@@ -788,6 +837,8 @@ fn classify(raw: &str) -> Option<(&'static str, &'static str)> {
          "On the server, check /etc/ssh/sshd_config has a 'Subsystem sftp' line (e.g. Subsystem sftp internal-sftp) and restart sshd.")
     } else if l.contains("keyring lookup failed") && no_keyring(raw) {
         (NO_KEYRING, NO_KEYRING_FIX)
+    } else if raw.contains(WAITING) {
+        (WAITING, UNLOCK)
     } else if raw.contains(NO_PASSWORD) {
         (NO_PASSWORD, "Edit the connection, enter the password again and save. If you use another keyring app now, the password may still be in the old one.")
     } else if has(&["keyring lookup failed"]) {
@@ -996,7 +1047,7 @@ fn kind_of(raw: &str) -> Kind {
         Kind::Network
     } else if is(&["connection refused", "connected, but the server never answered", "the host closed the connection"]) {
         Kind::Down
-    } else if is(&["couldn't read the stored password"]) {
+    } else if is(&["couldn't read the stored password", WAITING]) {
         Kind::Keyring
     } else {
         Kind::Other
@@ -1160,6 +1211,8 @@ fn cmd_check(cfg: &Config, c: &Connection) -> Value {
         ("the server answers, but this mount is stuck".to_string(), "Use Remount to replace it. Files that were being written may be incomplete.".to_string())
     } else if mounted {
         (String::new(), "It is mounted and the server answers.".to_string())
+    } else if c.has_password && keyring_locked() == Some(true) {
+        ("the server answers, but the keyring with its password is locked".to_string(), UNLOCK.to_string())
     } else {
         match &last {
             None => (String::new(), "The server answers. Mount should work.".to_string()),
@@ -1186,7 +1239,6 @@ fn unknown_server(c: &Connection) -> Option<Out> {
     Some(Out { ok: false, text: ssh::NOT_KNOWN.into(), stdout: String::new(), stderr: String::new(), timed_out: false })
 }
 
-/// gio asks User, Domain, Password (in that order) when it needs them.
 fn gio_mount(c: &Connection, password: Option<&str>) -> Out {
     if let Some(o) = unknown_server(c) {
         return o;
@@ -1194,12 +1246,29 @@ fn gio_mount(c: &Connection, password: Option<&str>) -> Out {
     if c.guest {
         return run("gio", &sv(&["mount", "-a", &uri(c)]), None, 60);
     }
-    let stdin = match (c.protocol.as_str(), password) {
-        ("smb", Some(p)) => Some(format!("{}\n{}\n{p}\n", c.user, c.domain)),
-        (_, Some(p)) => Some(format!("{p}\n")),
-        _ => None,
-    };
-    run("gio", &sv(&["mount", &uri(c)]), stdin.as_deref(), 60)
+    let answers = password.map(|p| Answers {
+        // Without a user, SSH logs in with the name from its config, or yours.
+        user: Some(if c.user.is_empty() && c.protocol == "sftp" { ssh::route(c).user } else { c.user.clone() }),
+        domain: Some(c.domain.clone()),
+        password: Some(p.to_string()),
+    });
+    let mut cmd = Command::new("gio");
+    cmd.args(["mount", &uri(c)]);
+    let mut o = run_answering(cmd, "gio", None, false, answers, 60);
+    if !o.ok {
+        if let Some(why) = gio_error(&o.text) {
+            o.text = why;
+        }
+    }
+    o
+}
+
+/// gio's own error, when it says more than that it asked for a login. The questions before it
+/// ("Authentication Required") would make every failure look like a wrong password.
+fn gio_error(text: &str) -> Option<String> {
+    let line = text.lines().rfind(|l| l.starts_with("gio: "))?;
+    let (_, why) = line.strip_prefix("gio: ")?.split_once(": ")?; // the address has no spaces
+    classify(why).map(|_| why.to_string())
 }
 
 /// Mount `c` with sshfs at `mp`. On failure the folder is cleaned up and the error logged.
@@ -1335,7 +1404,8 @@ fn explain_sshfs_reset(c: &Connection, raw: &str, password: Option<&str>) -> Str
         format!("login refused by the server: {}\n(wrong password, or no SSH key for this computer on the server)",
                 stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("").trim())
     } else if !ok {
-        return raw.to_string();
+        // ssh's own reason, which sshfs left out.
+        stderr.lines().rfind(|l| !l.trim().is_empty() && !l.starts_with("Warning:")).unwrap_or("").trim().to_string()
     } else if !stdout.contains(PROBE_MARK) {
         "the login works, but a login script on the server (usually ~/.bashrc) exits for non-interactive \
          sessions, so SFTP never starts. Fix that script on the server: for non-interactive shells it must \
@@ -1347,7 +1417,7 @@ fn explain_sshfs_reset(c: &Connection, raw: &str, password: Option<&str>) -> Str
         "the login works and the shell is clean, but the server's SFTP service didn't start \
          (check 'Subsystem sftp' in /etc/ssh/sshd_config on the server).".to_string()
     };
-    format!("{why}\n{raw}")
+    format!("{why}\n{raw}").trim_start().to_string()
 }
 
 /// Names of the programs that have something open under `root`. Reads only /proc: tools that
@@ -1358,7 +1428,7 @@ fn users_of(root: &Path) -> Vec<String> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()))
+        .filter(|e| e.file_name().to_string_lossy().parse::<u32>().is_ok_and(|pid| pid != std::process::id()))
         .map(|e| e.path())
         .filter(|p| {
             inside(p.join("cwd")) || inside(p.join("root"))
@@ -1429,7 +1499,7 @@ fn detach(c: &Connection, force: bool) -> Res<()> {
         }
         let mp = mp.to_string_lossy().into_owned();
         let mut o = run("fusermount3", &sv(&["-u", &mp]), None, 30);
-        if !o.ok {
+        if o.text.starts_with("cannot run") {
             o = run("fusermount", &sv(&["-u", &mp]), None, 30);
         }
         return if o.ok { Ok(()) } else { Err(unmount_fail(c, &o.text)) };
@@ -1540,7 +1610,10 @@ fn mount_with_retries(c: &Connection) -> Res<()> {
 /// anyone logs in and unlocks the keyring, so a stored password is waited for without limit.
 /// None: the user deleted it or turned "mount at login" off during the wait.
 fn mount_at_login(c: &Connection) -> Option<Res<()>> {
-    if c.has_password && keyring_locked() == Some(true) {
+    if c.has_password {
+        // Hosts wait side by side; one of them asking is enough.
+        static ASKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ASKING.lock().unwrap_or_else(|e| e.into_inner());
         while keyring_locked() == Some(true) {
             std::thread::sleep(Duration::from_secs(3));
         }
@@ -1571,6 +1644,12 @@ fn autostart_run(cfg: &Config) -> Value {
     let _ = sync_unit(cfg); // an older version may have written it
     let mut wanted: Vec<&Connection> = cfg.connections.iter().filter(|c| c.autostart).collect();
     wanted.sort_by_key(|c| c.has_password); // the ones that don't need the keyring go first
+    // Some logins never unlock it, so say what they are waiting for.
+    if wanted.iter().any(|c| c.has_password) && keyring_locked() == Some(true) {
+        for c in wanted.iter().filter(|c| c.has_password) {
+            record_result(&c.id, &Err(WAITING.to_string()));
+        }
+    }
     let hosts: Vec<&str> = wanted.iter().map(|c| c.host.as_str()).collect();
     let mut outcomes: Vec<Option<Res<()>>> = wanted.iter().map(|_| Some(Err("not tried".to_string()))).collect();
     std::thread::scope(|s| {
@@ -2230,6 +2309,33 @@ mod tests {
         let m = friendly("keyring lookup failed");
         assert!(m.contains("keyring"), "{m}");
         assert!(kind_of("keyring lookup failed") == Kind::Keyring);
+    }
+
+    #[test]
+    fn a_wrong_share_is_not_called_a_wrong_password() {
+        let asked = "Authentication Required\nEnter password for share “x” on “nas”:\nDomain [SAMBA]: Password: \n";
+        let why = gio_error(&format!("{asked}gio: smb://jo@nas/x/: Failed to mount Windows share: No such file or directory")).unwrap();
+        assert!(describe_failure(&conn("smb"), &why).problem.starts_with("the share or path"));
+        assert_eq!(gio_error(&format!("{asked}gio: smb://jo@nas/x/: Failed to mount Windows share: Invalid argument")), None, "says nothing");
+        assert_eq!(gio_error(asked), None);
+    }
+
+    #[test]
+    fn questions_get_their_own_answer_once() {
+        let ask = |script: &str| {
+            let answers = Answers { user: Some("jo".into()), domain: Some("WORK".into()), password: Some("p: w".into()) };
+            let mut cmd = Command::new("bash");
+            cmd.args(["-c", script]);
+            let t = Instant::now();
+            let o = run_answering(cmd, "bash", None, false, Some(answers), 10);
+            assert!(t.elapsed() < Duration::from_secs(5), "must not wait for an answer that never comes");
+            o.stdout
+        };
+        let q = "q() { printf '%s: ' \"$1\"; IFS= read -r a && got+=\"<$a>\" || got+=EOF; }; echo 'Enter password for “x”:'; ";
+        assert!(ask(&format!("{q} q 'Domain [SAMBA]'; q Password; echo; echo $got")).ends_with("<WORK><p: w>\n"));
+        assert!(ask(&format!("{q} q User; q Password; echo; echo $got")).ends_with("<jo><p: w>\n"));
+        assert!(ask(&format!("{q} q Password; q Password; echo; echo $got")).ends_with("<p: w>EOF\n"), "refused: don't try again");
+        assert!(ask(&format!("{q} q Choice; echo; echo $got")).ends_with("EOF\n"));
     }
 
     #[test]

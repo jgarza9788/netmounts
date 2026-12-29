@@ -994,6 +994,7 @@ noctalia.state.watch("nm.event", function(encoded)
         local r = e.reply
         if r.ok then
             browse.folders = r.folders
+            browse.path = shared.text(r.path) or browse.path -- a path in the home folder starts at the top
         else
             browse.failure = failureText(r)
             trust = r.host_key and { key = r.host_key, again = function()

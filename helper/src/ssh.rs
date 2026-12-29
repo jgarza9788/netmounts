@@ -70,14 +70,69 @@ fn known_hosts_lookup(config: &str, host: &str, port: u16) -> Option<(String, Ve
     Some((name, files))
 }
 
+/// Where ssh really goes for a connection, after ~/.ssh/config.
+pub struct Route {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    /// Through a jump host or a proxy command.
+    pub proxied: bool,
+    /// known_hosts has it under another name (HostKeyAlias).
+    alias: bool,
+}
+
+/// Only a port the user chose: otherwise the one in ~/.ssh/config must win.
+fn port_args(c: &Connection) -> Vec<String> {
+    c.port.map_or_else(Vec::new, |p| vec!["-p".into(), p.to_string()])
+}
+
+/// ssh's settings for this server ("key value" lines), without connecting.
+fn config_of(c: &Connection) -> Option<String> {
+    let mut args = sv(&["-G"]);
+    args.extend(port_args(c));
+    args.extend(sv(&["--", &net::ssh_target(c)]));
+    let o = run("ssh", &args, None, 10);
+    o.ok.then_some(o.stdout)
+}
+
+fn route_from(config: &str, c: &Connection) -> Route {
+    let get = |key: &str| config.lines().filter_map(|l| l.split_once(' ')).find(|(k, _)| *k == key).map(|(_, v)| v.trim());
+    Route {
+        host: get("hostname").unwrap_or(&c.host).to_string(),
+        port: get("port").and_then(|p| p.parse().ok()).unwrap_or(net::port_of(c)),
+        user: get("user").unwrap_or(&c.user).to_string(),
+        proxied: ["proxyjump", "proxycommand"].iter().any(|k| get(k).is_some_and(|v| v != "none")),
+        alias: get("hostkeyalias").is_some_and(|v| v != "none"),
+    }
+}
+
+/// Connect the way ssh itself would, but stop before logging in: the known_hosts line for the
+/// server, or what went wrong. A jump host on the way does get a login, with a key.
+pub fn ask_for_key(c: &Connection) -> Result<String, String> {
+    let dir = private_temp_dir("key").map_err(|e| e.to_string())?;
+    let file = dir.join("known");
+    let mut args = sv(&["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ControlPath=none", "-o", "PreferredAuthentications=none",
+        "-o", "StrictHostKeyChecking=accept-new", "-o", "HashKnownHosts=no", "-o", "GlobalKnownHostsFile=/dev/null",
+        "-o", &format!("UserKnownHostsFile=\"{}\"", file.display())]);
+    args.extend(port_args(c));
+    args.extend(sv(&["--", &net::ssh_target(c), "true"]));
+    let mut cmd = Command::new("ssh");
+    cmd.args(&args).env("SSH_ASKPASS_REQUIRE", "never");
+    let o = run_with(cmd, "ssh", None, false, 25);
+    let line = fs::read_to_string(&file).unwrap_or_default().lines().next().map(str::to_string);
+    let _ = fs::remove_dir_all(&dir);
+    line.ok_or_else(|| o.text.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("no answer").trim().to_string())
+}
+
+pub fn route(c: &Connection) -> Route {
+    route_from(&config_of(c).unwrap_or_default(), c)
+}
+
 /// Can ssh log in without asking whether to trust the server? Nobody can answer that
 /// question for gio or sshfs: gio waits for an answer until it is stopped.
 pub fn is_known(c: &Connection) -> bool {
-    let config = run("ssh", &sv(&["-G", "-p", &net::port_of(c).to_string(), "--", &net::ssh_target(c)]), None, 10);
-    if !config.ok {
-        return true; // can't tell; let ssh speak for itself
-    }
-    let Some((name, files)) = known_hosts_lookup(&config.stdout, &c.host, net::port_of(c)) else { return true };
+    let Some(config) = config_of(c) else { return true }; // can't tell; let ssh speak for itself
+    let Some((name, files)) = known_hosts_lookup(&config, &c.host, net::port_of(c)) else { return true };
     files.iter().filter(|f| f.exists()).any(|f| run("ssh-keygen", &sv(&["-F", &name, "-f", &f.to_string_lossy()]), None, 10).ok)
 }
 
@@ -93,9 +148,15 @@ fn parse_fingerprint(line: &str) -> Option<(String, String)> {
 
 /// The keys the server shows: (known_hosts line, fingerprint, type).
 fn scan(c: &Connection) -> Vec<(String, String, String)> {
-    let port = net::port_of(c).to_string();
-    let o = run("ssh-keyscan", &sv(&["-T", "5", "-p", &port, "-t", "ed25519,ecdsa,rsa", "--", &c.host]), None, 20);
-    let mut keys: Vec<_> = o.stdout
+    let at = route(c);
+    // ssh-keyscan ignores the SSH config: it would ask another computer than the one behind the
+    // jump host, or write a name that ssh doesn't look for.
+    let found = if at.proxied || at.alias {
+        ask_for_key(c).unwrap_or_default()
+    } else {
+        run("ssh-keyscan", &sv(&["-T", "5", "-p", &at.port.to_string(), "-t", "ed25519,ecdsa,rsa", "--", &at.host]), None, 20).stdout
+    };
+    let mut keys: Vec<_> = found
         .lines()
         .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
         .filter_map(|l| {
@@ -194,7 +255,8 @@ fn ssh(c: &Connection, options: &[&str], script: &str, askpass: Option<&Askpass>
     for o in options {
         args.extend(sv(&["-o", o]));
     }
-    args.extend(sv(&["-p", &net::port_of(c).to_string(), "--", &net::ssh_target(c), script]));
+    args.extend(port_args(c));
+    args.extend(sv(&["--", &net::ssh_target(c), script]));
     let mut cmd = Command::new("ssh");
     cmd.args(&args);
     if let Some(a) = askpass {
@@ -290,7 +352,7 @@ pub fn cmd_terminal(c: &Connection) -> Res<Value> {
             cmd.env("SSH_ASKPASS", me).env("SSH_ASKPASS_REQUIRE", "force").env(ASKPASS_ID, &c.id).args(["-o", "NumberOfPasswordPrompts=1"]);
         }
     }
-    cmd.args(["-t", "-o", "ConnectTimeout=15", "-p", &net::port_of(c).to_string(), "--", &net::ssh_target(c)]);
+    cmd.args(["-t", "-o", "ConnectTimeout=15"]).args(port_args(c)).args(["--", &net::ssh_target(c)]);
     cmd.args(shell_in(&c.path));
     println!("Connecting to {}…", net::ssh_target(c));
     let status = cmd.status().map_err(|e| format!("cannot run ssh: {e}"))?;
@@ -327,6 +389,18 @@ mod tests {
         assert_eq!(of("stricthostkeychecking ask"), Some(("[10.0.0.2]:2222".into(), vec!["/a".into(), "/b".into(), "/c".into()])));
         assert_eq!(of("hostkeyalias nas").unwrap().0, "nas");
         assert_eq!(of("stricthostkeychecking accept-new"), None);
+    }
+
+    #[test]
+    fn the_ssh_config_decides_where_a_server_is() {
+        let c = Connection { protocol: "sftp".into(), host: "nas".into(), ..Default::default() };
+        let r = route_from("host nas\nuser jo\nhostname 10.0.0.2\nport 2222\nproxyusefdpass no", &c);
+        assert_eq!((r.host.as_str(), r.port, r.user.as_str(), r.proxied), ("10.0.0.2", 2222, "jo", false));
+        assert!(route_from("hostname nas\nproxyjump gate", &c).proxied);
+        let r = route_from("", &c);
+        assert_eq!((r.host.as_str(), r.port), ("nas", 22));
+        assert!(port_args(&c).is_empty());
+        assert_eq!(port_args(&Connection { port: Some(22), ..c }), ["-p", "22"]);
     }
 
     #[test]

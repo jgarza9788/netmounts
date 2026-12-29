@@ -163,10 +163,29 @@ fn greeting(mut s: impl Read, set_wait: impl Fn(Duration), wait: Duration) -> Gr
 pub fn probe(c: &Connection) -> Report {
     let (port, service) = (port_of(c), service_of(c));
     let host = c.host.clone();
+    // ~/.ssh/config can give a server another address and port, as it does for ssh and gio.
+    let route = (c.protocol == "sftp").then(|| super::ssh::route(c));
+    if route.as_ref().is_some_and(|r| r.proxied) {
+        return match super::ssh::ask_for_key(c) {
+            Ok(_) => Report {
+                reach: Reach::Ok,
+                steps: vec![Step { status: "ok", text: format!("SSH answers, through the jump host in your SSH config for {host}") }],
+                problem: String::new(),
+                fix: String::new(),
+            },
+            Err(why) => Report {
+                reach: Reach::Silent,
+                steps: vec![Step { status: "bad", text: format!("ssh says: {why}") }],
+                problem: format!("can't reach {host} through the jump host in your SSH config"),
+                fix: format!("Check that both servers are on, and that this computer logs in to the jump host with a key, without questions. Test with: ssh {}", ssh_target(c)),
+            },
+        };
+    }
+    let (address, port) = route.map_or_else(|| (host.clone(), port), |r| (r.host, r.port));
     let mut steps: Vec<Step> = Vec::new();
     let mut step = |status: &'static str, text: String| steps.push(Step { status, text });
 
-    let target = (host.clone(), port);
+    let target = (address.clone(), port);
     let addrs: Vec<SocketAddr> = bounded(RESOLVE_WAIT, move || target.to_socket_addrs().ok().map(|i| i.take(4).collect())).unwrap_or_default();
     if addrs.is_empty() {
         step("bad", format!("No address found for '{host}'"));

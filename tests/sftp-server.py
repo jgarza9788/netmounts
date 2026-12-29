@@ -12,6 +12,9 @@ home = os.path.join(base, "home")
 
 
 class Server(asyncssh.SSHServer):
+    def connection_requested(self, dest_host, dest_port, orig_host, orig_port):
+        return True  # also a jump host
+
     def begin_auth(self, username):
         return True
 

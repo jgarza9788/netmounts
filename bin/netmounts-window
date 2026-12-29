@@ -424,6 +424,9 @@ class BrowsePage(Adw.NavigationPage):
         ctl(["browse"], done, {**self.body, "path": path})
 
     def fill(self, r):
+        self.path = r["path"]  # a path in the home folder starts at the top
+        self.where.set_label(self.path or "/")
+        self.up.set_sensitive(bool(self.path.strip("/")))
         self.box.remove_all()
         for f in r["folders"]:
             row = Adw.ActionRow(title=f["name"], use_markup=False, activatable=self.body["protocol"] != "nfs")
@@ -623,8 +626,9 @@ class Window(Adw.ApplicationWindow):
         return True
 
     def closing(self, *_):
-        page = self.page()
-        if isinstance(page, FormPage) and page.dirty():
+        pages = self.nav.get_navigation_stack()  # the form may be under the folder browser
+        page = next((p for p in pages if isinstance(p, FormPage) and p.dirty()), None)
+        if page:
             page.leave(lambda: (self.show_list(), self.close()))
             return True
         GLib.source_remove(self.timer)

@@ -30,18 +30,26 @@ fn same_path(a: &str, b: &str) -> bool {
     a.trim_matches('/') == b.trim_matches('/')
 }
 
+/// With sshfs, "media" and "" are in the home folder, unlike "/media" and "/".
+fn from_the_top(c: &Connection) -> bool {
+    c.backend != "sshfs" || c.path.starts_with('/')
+}
+
 fn saved_as<'a>(cfg: &'a Config, c: &Connection, path: &str) -> Option<&'a str> {
     cfg.connections
         .iter()
         .find(|x| x.protocol == c.protocol && x.host.eq_ignore_ascii_case(&c.host) && x.user == c.user
-            && net::port_of(x) == net::port_of(c) && same_path(&x.path, path))
+            && net::port_of(x) == net::port_of(c) && from_the_top(x) && same_path(&x.path, path))
         .map(|x| x.name.as_str())
 }
 
 /// Same body as `test`; `path` is the folder to look in (empty: the top of the server).
 pub fn cmd_browse(cfg: &Config, input: &str) -> Res<Value> {
     let mut raw: Value = serde_json::from_str(input).map_err(|e| format!("bad JSON: {e}"))?;
-    let dir = raw["path"].as_str().unwrap_or("").trim().trim_matches('/').to_string();
+    let given = raw["path"].as_str().unwrap_or("").trim();
+    // sshfs also takes a path relative to the home folder. gio can't tell where that is.
+    let relative = raw["backend"] == "sshfs" && !given.starts_with('/');
+    let dir = if relative { String::new() } else { given.trim_matches('/').to_string() };
     raw["backend"] = json!("gio"); // only to look around; the saved connection can use sshfs
     raw["path"] = json!(if dir.is_empty() && raw["protocol"] == "smb" { "top".to_string() } else { format!("/{dir}") });
     let (mut c, password) = body_login(cfg, raw)?;
@@ -167,6 +175,15 @@ mod tests {
         assert_eq!(folder_name("notes.txt\t12\t(regular)"), None);
         assert_eq!(folder_name("junk"), None);
         assert_eq!(export_path("/srv/media 192.168.1.0/24"), Some("/srv/media"));
+    }
+
+    #[test]
+    fn a_folder_in_the_home_is_another_folder() {
+        let c = Connection { name: "x".into(), protocol: "sftp".into(), host: "nas".into(), backend: "sshfs".into(), path: "media".into(), ..Default::default() };
+        let mut cfg = Config { connections: vec![c.clone()], ..Default::default() };
+        assert_eq!(saved_as(&cfg, &c, "/media"), None);
+        cfg.connections[0].path = "/media".into();
+        assert_eq!(saved_as(&cfg, &c, "/media"), Some("x"));
     }
 
     #[test]

@@ -229,8 +229,9 @@ Tests, none of which touch your own mounts, keys or servers:
 - `tests/stuck.sh`: shares that stopped answering, with FUSE folders that never answer and a cut connection, in a sandbox
 - `tests/setup.sh`: `setup.sh`, with fake tools
 - `tests/sftp.sh`: the real `gio` against a throwaway SFTP server, in a sandbox (needs `bwrap` and Python's `asyncssh`)
+- `tests/smb.sh`: the same against a throwaway SMB server (needs Samba, or Python's `impacket` for a shorter run)
 
-GitHub runs all but the last one on every push.
+GitHub runs all but the last two on every push.
 
 ### Verifying the prebuilt binary
 
