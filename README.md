@@ -71,16 +71,26 @@ The window needs `gtk4`, `libadwaita` and `python3-gobject-base`; without them t
 
 ## Install
 
+Add my plugin source once and enable the plugin. Noctalia keeps it up to date. Then run its setup script:
+
+```sh
+noctalia msg plugins source add jgarza git https://github.com/jgarza9788/noctalia-plugins
+noctalia msg plugins enable jgarza/netmounts
+~/.local/state/noctalia/plugins/materialized/jgarza/netmounts/setup.sh --install
+```
+
+Or clone it, for example to work on the code. Setup then adds the plugin to Noctalia too:
+
 ```sh
 git clone https://github.com/jgarza9788/netmounts ~/.local/share/noctalia-plugins/netmounts
 ~/.local/share/noctalia-plugins/netmounts/setup.sh --install
 ```
 
-Run it as your normal user, inside your Noctalia session. It asks for sudo only to install packages, and it:
+Run setup as your normal user, inside your Noctalia session. It asks for sudo only to install packages, and it:
 
 1. installs the missing packages with `dnf`
 2. sets up a keyring for your passwords, if you don't have one (see [Keyring](#keyring))
-3. adds the plugin to Noctalia and enables it
+3. adds the plugin to Noctalia and enables it, if you haven't
 4. adds Net Mounts to your application list
 
 Then add the **Net Mounts** widget to your bar in Noctalia's Settings.
