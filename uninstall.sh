@@ -171,4 +171,4 @@ echo
 echo "${bold}Finished.${off} Not removed (do it yourself if you want):"
 echo "  - the plugin folder:  rm -rf '$here'   ${red}(deletes this script and the source)${off}"
 echo "  - packages:           sudo dnf remove fuse-sshfs   (gvfs, libsecret etc. are shared with other apps)"
-echo "  - disable it in Noctalia: noctalia msg plugins disable jgarza/netmounts"
+echo "  - disable it in Pollen: pollen-msg plugin-disable jgarza/netmounts"

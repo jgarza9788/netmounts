@@ -1,4 +1,4 @@
-# Net Mounts: saved SMB, SFTP and NFS connections for Noctalia v5.
+# Net Mounts: saved SMB, SFTP and NFS connections for Pollen.
 # The service runs bin/mountsctl (Rust, source in helper/) and publishes what it
 # learns; the panel, the bar widget and the launcher provider only show that state
 # and send commands. bin/netmounts-window is a separate GTK window that does the same
@@ -7,7 +7,7 @@
 id = "jgarza/netmounts"
 name = "Net Mounts"
 version = "1.3.4"
-plugin_api = 55
+plugin_api = 1
 author = "jgarza"
 license = "MIT"
 icon = "server-2"

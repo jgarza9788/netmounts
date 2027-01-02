@@ -1,7 +1,10 @@
 # Net Mounts
 
+> This is the version for [Pollen](https://github.com/noctalia-dev/pollen). For Noctalia, use the
+> [`main` branch](https://github.com/jgarza9788/netmounts/tree/main). The screenshots were taken on Noctalia.
+
 Manage your network mounts (SMB, SFTP/SSH, NFS) from a window or a panel in
-[Noctalia](https://noctalia.dev). Save a connection once, then mount it with a click or when you log in. If it drops, it
+[Pollen](https://github.com/noctalia-dev/pollen). Save a connection once, then mount it with a click or when you log in. If it drops, it
 comes back by itself, and if it can't, Net Mounts tells you why. Passwords live in your keyring, never in a config file.
 
 ![The window, tiled like any other: saved connections with mount, SSH, mount at login, add folders, edit, duplicate and delete](screenshots/window.png)
@@ -10,7 +13,7 @@ Or as a panel that floats above your windows:
 
 ![The panel: the same connections and actions](screenshots/list.png)
 
-This is the Noctalia version of [mounts](https://github.com/jgarza9788/mounts), a plugin for the Omarchy shell. The
+This is the Pollen version of [mounts](https://github.com/jgarza9788/mounts), a plugin for the Omarchy shell. The
 interface is new (Luau instead of QML); the Rust helper that does the mounting is the same one, adapted. It is made
 for and tested on Umbriel, but doesn't use anything specific to that compositor.
 
@@ -25,7 +28,7 @@ for and tested on Umbriel, but doesn't use anything specific to that compositor.
 ## Window or panel
 
 By default Net Mounts opens as a **window**. It is a normal application window (GTK 4), so your compositor tiles, scrolls
-and moves it like any other, and it follows Noctalia's GTK colors as they change. Noctalia panels are overlays and can't
+and moves it like any other, and it follows Pollen's GTK colors as they change. Pollen panels are overlays and can't
 do that. If you prefer the overlay, set **Open as** to **Panel** in the plugin's settings. Both do the same things.
 
 The window needs `gtk4`, `libadwaita` and `python3-gobject-base`; without them the panel opens instead. The window's app id is
@@ -71,29 +74,29 @@ The window needs `gtk4`, `libadwaita` and `python3-gobject-base`; without them t
 
 ## Install
 
-Add my plugin source once and enable the plugin. Noctalia keeps it up to date. Then run its setup script:
+Add my plugin source once and enable the plugin. Pollen keeps it up to date. Then run its setup script:
 
 ```sh
-noctalia msg plugins source add jgarza git https://github.com/jgarza9788/noctalia-plugins
-noctalia msg plugins enable jgarza/netmounts
-~/.local/state/noctalia/plugins/materialized/jgarza/netmounts/setup.sh --install
+pollen-msg plugin-source-add jgarza git https://github.com/jgarza9788/pollen-plugins
+pollen-msg plugin-enable jgarza/netmounts
+~/.local/state/pollen/plugins/materialized/jgarza/netmounts/setup.sh --install
 ```
 
-Or clone it, for example to work on the code. Setup then adds the plugin to Noctalia too:
+Or clone it, for example to work on the code. Setup then adds the plugin to Pollen too:
 
 ```sh
-git clone https://github.com/jgarza9788/netmounts ~/.local/share/noctalia-plugins/netmounts
-~/.local/share/noctalia-plugins/netmounts/setup.sh --install
+git clone -b pollen https://github.com/jgarza9788/netmounts ~/.local/share/pollen-plugins/netmounts
+~/.local/share/pollen-plugins/netmounts/setup.sh --install
 ```
 
-Run setup as your normal user, inside your Noctalia session. It asks for sudo only to install packages, and it:
+Run setup as your normal user, inside your Pollen session. It asks for sudo only to install packages, and it:
 
 1. installs the missing packages with `dnf`
 2. sets up a keyring for your passwords, if you don't have one (see [Keyring](#keyring))
-3. adds the plugin to Noctalia and enables it, if you haven't
+3. adds the plugin to Pollen and enables it, if you haven't
 4. adds Net Mounts to your application list
 
-Then add the **Net Mounts** widget to your bar in Noctalia's Settings.
+Then add the **Net Mounts** widget to your bar in Pollen's Settings.
 
 | Command | What it does |
 | --- | --- |
@@ -152,10 +155,10 @@ Open it in any of these ways:
 - Bind a key. For Umbriel, in the keybinds section of `~/.config/umbriel/config.toml`:
 
   ```toml
-  "Mod+Shift+M" = "spawn noctalia msg plugin jgarza/netmounts:service all show"
+  "Mod+Shift+M" = "spawn pollen-msg plugin-dispatch jgarza/netmounts:service all show"
   ```
 
-  To always open the panel, use `noctalia msg panel-toggle jgarza/netmounts:panel`.
+  To always open the panel, use `pollen-msg panel-toggle jgarza/netmounts:panel`.
 
 Keys in the window: `Ctrl+N` new connection, `Ctrl+L` log, `Ctrl+R` refresh, `Ctrl+F` search, `Ctrl+W` close.
 
@@ -166,9 +169,9 @@ password.
 From a script or a keybind:
 
 ```sh
-noctalia msg plugin jgarza/netmounts:service all mount nas      # also: unmount, toggle, open, ssh
-noctalia msg plugin jgarza/netmounts:service all mount_all      # also: unmount_all, refresh
-noctalia msg panel-open jgarza/netmounts:panel log              # also: new, "edit nas", or text to search for
+pollen-msg plugin-dispatch jgarza/netmounts:service all mount nas      # also: unmount, toggle, open, ssh
+pollen-msg plugin-dispatch jgarza/netmounts:service all mount_all      # also: unmount_all, refresh
+pollen-msg panel-open jgarza/netmounts:panel log              # also: new, "edit nas", or text to search for
 ```
 
 ![The form, after a successful test](screenshots/form.png)

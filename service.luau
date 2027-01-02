@@ -32,10 +32,10 @@ local running = {} -- long commands: { deadline, finish }
 -- ── Publishing ───────────────────────────────────────────────────────────────
 
 local function publish()
-    local encoded = noctalia.json.encode(snap)
+    local encoded = platform.json.encode(snap)
     if encoded ~= lastEncoded then
         lastEncoded = encoded
-        noctalia.state.set("nm.snapshot", encoded)
+        platform.state.set("nm.snapshot", encoded)
     end
 end
 
@@ -44,24 +44,24 @@ local function event(kind, data)
     for key, value in data or {} do
         e[key] = value
     end
-    noctalia.state.set("nm.event", noctalia.json.encode(e))
+    platform.state.set("nm.event", platform.json.encode(e))
 end
 
 -- Say it in the panel when it is showing, as a notification otherwise.
 local function report(text, isError)
-    if noctalia.state.get("nm.panel") == "open" then
+    if platform.state.get("nm.panel") == "open" then
         event("toast", { text = text, isError = isError or false })
     elseif isError then
-        noctalia.notifyError("Net Mounts", text)
+        platform.notifyError("Net Mounts", text)
     else
-        noctalia.notify("Net Mounts", text)
+        platform.notify("Net Mounts", text)
     end
 end
 
 -- ── Running mountsctl ────────────────────────────────────────────────────────
 
 local function binary()
-    return (noctalia.pluginDir() or ".") .. "/bin/mountsctl"
+    return (platform.pluginDir() or ".") .. "/bin/mountsctl"
 end
 
 local function quote(s)
@@ -69,8 +69,8 @@ local function quote(s)
 end
 
 local function setTick()
-    local poll = math.clamp(tonumber(noctalia.getConfig("poll_interval")) or 15, 5, 300) * 1000
-    noctalia.setUpdateInterval(#running > 0 and math.min(poll, 5000) or poll)
+    local poll = math.clamp(tonumber(platform.getConfig("poll_interval")) or 15, 5, 300) * 1000
+    platform.setUpdateInterval(#running > 0 and math.min(poll, 5000) or poll)
 end
 
 local function runShort(args, done, timeoutMs)
@@ -78,7 +78,7 @@ local function runShort(args, done, timeoutMs)
     for _, a in args do
         table.insert(argv, a)
     end
-    local started = noctalia.runAsync(argv, function(result)
+    local started = platform.runAsync(argv, function(result)
         if result.timedOut then
             done({ error = "mountsctl timed out" })
             return
@@ -95,7 +95,7 @@ local function runLong(args, done)
     for _, a in args do
         table.insert(parts, quote(a))
     end
-    local job = { deadline = noctalia.nowMs() + LONG_DEADLINE_MS }
+    local job = { deadline = platform.nowMs() + LONG_DEADLINE_MS }
     local reply = nil
     function job.finish(r)
         local i = table.find(running, job)
@@ -109,7 +109,7 @@ local function runLong(args, done)
     table.insert(running, job)
     setTick()
     -- runStream has no exit callback, so the shell prints a mark when the command ends.
-    local started = noctalia.runStream(table.concat(parts, " ") .. `; echo; echo {END_MARK}`, function(line)
+    local started = platform.runStream(table.concat(parts, " ") .. `; echo; echo {END_MARK}`, function(line)
         if line == END_MARK then
             job.finish(reply or { error = NOT_BUILT })
         elseif line ~= "" then
@@ -130,11 +130,11 @@ local refresh
 -- slept. mountsctl first checks that the server answers, so a server that is off costs no
 -- login attempts, and it gives up by itself on anything waiting won't fix.
 local function reconnectLost()
-    if noctalia.getConfig("auto_reconnect") == false then
+    if platform.getConfig("auto_reconnect") == false then
         retry = {}
         return
     end
-    local now, lostHosts = noctalia.nowMs(), {}
+    local now, lostHosts = platform.nowMs(), {}
     for _, c in snap.connections do
         local host = c.host:lower()
         if c.lost and not snap.busy[c.id] then
@@ -147,7 +147,7 @@ local function reconnectLost()
                     r.running = false
                     if reply.waiting then
                         r.tries += 1
-                        r.at = noctalia.nowMs() + RETRY_AFTER_MS[math.min(r.tries + 1, #RETRY_AFTER_MS)]
+                        r.at = platform.nowMs() + RETRY_AFTER_MS[math.min(r.tries + 1, #RETRY_AFTER_MS)]
                     else
                         r.tries, r.at = 0, 0
                     end
@@ -292,7 +292,7 @@ local function runAll(mount)
 end
 
 local function requestPrefix()
-    local runtime = noctalia.getenv("XDG_RUNTIME_DIR")
+    local runtime = platform.getenv("XDG_RUNTIME_DIR")
     return runtime and runtime ~= "" and runtime .. "/netmounts-req-" or nil
 end
 
@@ -340,17 +340,17 @@ end
 function actions.open(cmd)
     local c = find(cmd.id)
     if c then
-        noctalia.runAsync({ "xdg-open", shared.text(c.mountpoint) or shared.text(c.location) or c.uri })
+        platform.runAsync({ "xdg-open", shared.text(c.mountpoint) or shared.text(c.location) or c.uri })
     end
 end
 
--- A shell on the server, in the terminal chosen in Noctalia.
+-- A shell on the server, in the terminal chosen in Pollen.
 function actions.ssh(cmd)
     local c = find(cmd.id)
     if c == nil or c.protocol ~= "sftp" then
         report(c and `{c.name} doesn't use SSH` or `No connection '{cmd.id}'`, true)
-    elseif not noctalia.runInTerminal(quote(binary()) .. " ssh " .. quote(c.id)) then
-        report("Couldn't open a terminal. Choose one in Noctalia's settings.", true)
+    elseif not platform.runInTerminal(quote(binary()) .. " ssh " .. quote(c.id)) then
+        report("Couldn't open a terminal. Choose one in Pollen's settings.", true)
     end
 end
 
@@ -399,14 +399,14 @@ local function withRequest(cmd, verb, flag, done)
         return
     end
     if snap[flag] then
-        noctalia.removeFile(cmd.file)
+        platform.removeFile(cmd.file)
         return
     end
     snap[flag] = true
     publish()
     runLong({ verb, "--body-file", cmd.file }, function(r)
-        if noctalia.fileExists(cmd.file) then
-            noctalia.removeFile(cmd.file) -- mountsctl never ran
+        if platform.fileExists(cmd.file) then
+            platform.removeFile(cmd.file) -- mountsctl never ran
         end
         snap[flag] = false
         done(r)
@@ -467,13 +467,13 @@ local function dispatch(cmd)
     if action then
         action(cmd)
     else
-        noctalia.log(`netmounts: unknown action '{cmd.action}'`)
+        platform.log(`netmounts: unknown action '{cmd.action}'`)
     end
 end
 
 -- ── Lifecycle ────────────────────────────────────────────────────────────────
 
-noctalia.state.watch("nm.cmd", function(encoded)
+platform.state.watch("nm.cmd", function(encoded)
     local cmd = shared.decode(encoded)
     if cmd == nil or cmd.n == lastCmd then
         return
@@ -486,9 +486,9 @@ end)
 local prefix = requestPrefix()
 if prefix then
     local dir, name = prefix:match("^(.*)/([^/]+)$")
-    for _, entry in noctalia.listDir(dir) or {} do
+    for _, entry in platform.listDir(dir) or {} do
         if entry:sub(1, #name) == name then
-            noctalia.removeFile(`{dir}/{entry}`)
+            platform.removeFile(`{dir}/{entry}`)
         end
     end
 end
@@ -497,7 +497,7 @@ refreshDeps()
 
 function update()
     setTick()
-    local now = noctalia.nowMs()
+    local now = platform.nowMs()
     for _, job in table.clone(running) do
         if now > job.deadline then
             job.finish({ error = "mountsctl never answered" })
@@ -510,9 +510,9 @@ function onConfigChanged()
     setTick()
 end
 
--- noctalia msg plugin jgarza/netmounts:service all mount nas
+-- pollen-msg plugin-dispatch jgarza/netmounts:service all mount nas
 function onIpc(name, payload)
-    local id = noctalia.string.trim(payload or "")
+    local id = platform.string.trim(payload or "")
     if name == "show" then
         shared.open(false)
     elseif name == "mount_all" or name == "unmount_all" or name == "refresh" then
@@ -520,6 +520,6 @@ function onIpc(name, payload)
     elseif name == "mount" or name == "unmount" or name == "toggle" or name == "open" or name == "ssh" then
         dispatch({ action = name, id = id })
     else
-        noctalia.log(`netmounts: unknown event '{name}'`)
+        platform.log(`netmounts: unknown event '{name}'`)
     end
 end

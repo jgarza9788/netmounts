@@ -20,7 +20,7 @@ local function isKeyword(query)
 end
 
 function onQuery(query)
-    local filter = noctalia.string.trim(query or ""):lower()
+    local filter = platform.string.trim(query or ""):lower()
     local snap = shared.snapshot() or { connections = {}, busy = {}, errors = {} }
     local keyword = isKeyword(filter)
     local rows = {}
@@ -36,7 +36,7 @@ function onQuery(query)
     for _, c in snap.connections do
         local score = nil
         if filter ~= "" then
-            score = keyword and 50 or (#filter >= 2 and noctalia.fuzzyScore(filter, c.name)) or nil
+            score = keyword and 50 or (#filter >= 2 and platform.fuzzyScore(filter, c.name)) or nil
         end
         if filter == "" or score then
             local verb = c.stale and "Remount" or (c.mounted and "Unmount" or "Mount")

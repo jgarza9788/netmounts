@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Tests setup.sh against fake dnf, systemctl, busctl, rpm and noctalia. Changes nothing real.
+# Tests setup.sh against fake dnf, systemctl, busctl, rpm and pollen-msg. Changes nothing real.
 set -uo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd -P)"
 t="$(mktemp -d)"; trap 'rm -rf "${t:?}"' EXIT
-mkdir -p "$t/fake" "$t/noctalia-plugins" "$t/elsewhere"
-for d in noctalia-plugins elsewhere; do
+mkdir -p "$t/fake" "$t/pollen-plugins" "$t/elsewhere"
+for d in pollen-plugins elsewhere; do
   mkdir -p "$t/$d/netmounts/bin"; cp "$repo/setup.sh" "$t/$d/netmounts/"
   printf '#!/bin/sh\nexit 0\n' > "$t/$d/netmounts/bin/mountsctl"; chmod +x "$t/$d/netmounts/bin/mountsctl"
 done
@@ -29,13 +29,15 @@ case "$*" in
   *Locked*) echo "b false" ;;
 esac
 E
-fake noctalia <<'E'
-echo "noctalia $*" >> "$L"
+fake pollen-msg <<'E'
+echo "pollen-msg $*" >> "$L"
 [[ -e $S/not-running ]] && exit 1
 case "$*" in
-  *"source add"*) echo disabled > "$S/plugin" ;;
-  *"plugins enable"*) echo enabled > "$S/plugin" ;;
-  *"plugins list"*) echo "a/b [community] 1.0 enabled"; [[ -e $S/plugin ]] && echo "jgarza/netmounts [x] 1.0 $(cat "$S/plugin") requires gio" ;;
+  *"source-add"*) echo disabled > "$S/plugin" ;;
+  *plugin-enable*) echo enabled > "$S/plugin" ;;
+  *plugin-list*) printf '[{"id":"a/b","version":"1.0","enabled":true}'
+    [[ -e $S/plugin ]] && printf ',{"id":"jgarza/netmounts","version":"1.0","enabled":%s}' "$([[ $(cat "$S/plugin") == enabled ]] && echo true || echo false)"
+    echo ']' ;;
 esac
 exit 0
 E
@@ -43,21 +45,21 @@ fails=0
 reset() { rm -rf "${t:?}/state" "${t:?}/calls" "${t:?}/data"; mkdir -p "$t/state"; : > "$t/calls"; }
 setup() { local d=$1; shift; out="$(PATH="$t/fake:$PATH" XDG_DATA_HOME="$t/data" bash "$t/$d/netmounts/setup.sh" "$@" 2>&1)"; rc=$?; calls="$(cat "$t/calls")"; }
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; echo "$out" | sed 's/^/     | /'; echo "$calls" | sed 's/^/     > /'; fails=1; fi; }
-p=noctalia-plugins
+p=pollen-plugins
 
 reset; setup $p
 check "checking a fresh system fails and says how to fix it" '[[ $rc == 1 && $out == *--install* && $out == *"no keyring service"* ]]'
-check "checking changes nothing" '[[ $calls != *sudo* && $calls != *"enable"* && $calls != *"source add"* && ! -e $t/data ]]'
+check "checking changes nothing" '[[ $calls != *sudo* && $calls != *"enable"* && $calls != *"source-add"* && ! -e $t/data ]]'
 reset; setup $p --install --dry-run
-check "a dry run shows the steps" '[[ $rc == 0 && $out == *oo7-daemon*pam_oo7*gcr3* && $out == *"plugins source add netmounts path"* ]]'
-check "a dry run changes nothing" '[[ $calls != *sudo* && $calls != *"enable"* && $calls != *"source add"* && ! -e $t/data ]]'
+check "a dry run shows the steps" '[[ $rc == 0 && $out == *oo7-daemon*pam_oo7*gcr3* && $out == *"plugin-source-add netmounts path"* ]]'
+check "a dry run changes nothing" '[[ $calls != *sudo* && $calls != *"enable"* && $calls != *"source-add"* && ! -e $t/data ]]'
 reset; setup $p --install --yes
 check "a fresh install ends ready" '[[ $rc == 0 && $out == *Ready.* ]]'
 check "it installs and starts the keyring" '[[ $calls == *"dnf install -y"*oo7-daemon* && $calls == *"systemctl --user enable --now oo7-daemon.service"* ]]'
-check "it adds and enables the plugin" '[[ $calls == *"source add netmounts path $t/$p"* && $calls == *"plugins enable jgarza/netmounts"* ]]'
+check "it adds and enables the plugin" '[[ $calls == *"source-add netmounts path $t/$p"* && $calls == *"plugin-enable jgarza/netmounts"* ]]'
 check "it adds the app entry" '[[ -e $t/data/applications/io.github.jgarza9788.netmounts.desktop ]]'
 : > "$t/calls"; setup $p --install --yes
-check "running it again does nothing to the keyring or plugin" '[[ $rc == 0 && $calls != *"oo7-daemon pam"* && $calls != *"enable --now"* && $calls != *"plugins enable"* ]]'
+check "running it again does nothing to the keyring or plugin" '[[ $rc == 0 && $calls != *"oo7-daemon pam"* && $calls != *"enable --now"* && $calls != *"plugin-enable"* ]]'
 for other in gnome-keyring-d kwalletd6 activatable; do
   reset; echo $other > "$t/state/provider"; setup $p --install --yes
   check "an existing keyring is left alone ($other)" '[[ $rc == 0 && $calls != *oo7* ]]'
@@ -65,9 +67,9 @@ done
 reset; touch "$t/state/dnf-fails"; setup $p --install --yes
 check "a failed package install is reported" '[[ $rc == 1 && $out != *Ready.* && $calls != *"enable --now"* ]]'
 reset; touch "$t/state/not-running"; setup $p --install --yes
-check "Noctalia not running is reported" '[[ $rc == 1 && $out == *"not running"* ]]'
+check "Pollen not running is reported" '[[ $rc == 1 && $out == *"not running"* ]]'
 reset; setup elsewhere --install --yes
-check "a folder Noctalia can't load is explained" '[[ $rc == 1 && $out == *"mv "* && $calls != *"source add"* ]]'
+check "a folder Pollen can't load is explained" '[[ $rc == 1 && $out == *"mv "* && $calls != *"source-add"* ]]'
 reset; setup $p --nonsense
 check "an unknown option is refused" '[[ $rc == 2 ]]'
 exit $fails

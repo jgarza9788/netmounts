@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Net Mounts window: a normal application window for the saved connections.
 
-A Noctalia panel is an overlay, which a compositor can't tile. This is the same thing as
+A Pollen panel is an overlay, which a compositor can't tile. This is the same thing as
 a regular window (GTK 4 / libadwaita), so Umbriel and others place it like any other.
 All the work is done by `mountsctl`, next to this file.
 
@@ -27,7 +27,7 @@ try:
     from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 except (ImportError, ValueError) as e:
     print(f"netmounts-window needs GTK 4, libadwaita and PyGObject: {e}", file=sys.stderr)
-    subprocess.run(["noctalia", "msg", "panel-open", "jgarza/netmounts:panel"], check=False)
+    subprocess.run(["pollen-msg", "panel-open", "jgarza/netmounts:panel"], check=False)
     sys.exit(1)
 
 PROTOCOLS = [("smb", "SMB"), ("sftp", "SFTP / SSH"), ("nfs", "NFS")]
@@ -719,12 +719,12 @@ class Window(Adw.ApplicationWindow):
             missing()
 
     def open_ssh(self, c):
-        """A shell on the server, in the default terminal; without xdg-terminal-exec, in Noctalia's."""
-        def ask_noctalia():
-            no = lambda: self.toast("Couldn't open a terminal. Choose one in Noctalia's settings.")
-            self.spawn(["noctalia", "msg", "plugin", "jgarza/netmounts:service", "all", "ssh", c["id"]], no, no)
+        """A shell on the server, in the default terminal; without xdg-terminal-exec, in Pollen's."""
+        def ask_pollen():
+            no = lambda: self.toast("Couldn't open a terminal. Choose one in Pollen's settings.")
+            self.spawn(["pollen-msg", "plugin-dispatch", "jgarza/netmounts:service", "all", "ssh", c["id"]], no, no)
         # Its exit status is the shell's own, so only "missing" means there was no terminal.
-        self.spawn(["xdg-terminal-exec", CTL, "ssh", c["id"]], lambda: None, ask_noctalia)
+        self.spawn(["xdg-terminal-exec", CTL, "ssh", c["id"]], lambda: None, ask_pollen)
 
     def add_folders(self, c):
         """More folders from a server that is already saved, with the same login."""
@@ -791,7 +791,7 @@ class Window(Adw.ApplicationWindow):
         """Refresh here, and tell the plugin, so the bar icon doesn't wait for its next check."""
         self.refresh()
         try:
-            Gio.Subprocess.new(["noctalia", "msg", "plugin", "jgarza/netmounts:service", "all", "refresh"],
+            Gio.Subprocess.new(["pollen-msg", "plugin-dispatch", "jgarza/netmounts:service", "all", "refresh"],
                                Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE)
         except GLib.Error:
             pass
@@ -1026,10 +1026,10 @@ class App(Adw.Application):
         own = Gtk.CssProvider()
         own.load_from_string(CSS)
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), own, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-        # GTK reads the colors Noctalia writes only at startup; follow them as the wallpaper changes.
+        # GTK reads the colors Pollen writes only at startup; follow them as the wallpaper changes.
         self.colors = Gtk.CssProvider()
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self.colors, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
-        file = Gio.File.new_for_path(os.path.join(GLib.get_user_config_dir(), "gtk-4.0", "noctalia.css"))
+        file = Gio.File.new_for_path(os.path.join(GLib.get_user_config_dir(), "gtk-4.0", "pollen-theme.css"))
         self.monitor = file.monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, None)
         self.monitor.connect("changed", lambda *_: self.load_colors(file))
         self.load_colors(file)

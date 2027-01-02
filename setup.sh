@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Set up Net Mounts: packages, a keyring for the passwords, the Noctalia plugin, the app entry.
+# Set up Net Mounts: packages, a keyring for the passwords, the Pollen plugin, the app entry.
 #   ./setup.sh                      check only; exit 1 if something required is missing
 #   ./setup.sh --install            set up everything that is missing (dnf asks for sudo)
 #   ./setup.sh --install --yes      the same, without dnf's question
@@ -178,11 +178,18 @@ install_keyring() {
   fi
 }
 
-# ── Noctalia ────────────────────────────────────────────────────────────────
-plugin_line() { noctalia msg plugins list 2>/dev/null | awk -v p="$plugin" '$1 == p'; }
+# ── Pollen ────────────────────────────────────────────────────────────────
+# "<id> <version> enabled|disabled", or nothing when no source has the plugin.
+plugin_line() {
+  pollen-msg plugin-list 2>/dev/null | python3 -c '
+import json, sys
+for p in json.load(sys.stdin):
+    if p["id"] == sys.argv[1]: print(p["id"], p["version"], "enabled" if p["enabled"] else "disabled")
+' "$plugin" 2>/dev/null
+}
 
-check_noctalia() {
-  heading "Noctalia"
+check_pollen() {
+  heading "Pollen"
   if [[ "$(uname -m)" != x86_64 ]] && ! "$here/bin/mountsctl" list >/dev/null 2>&1; then
     bad helper "the included bin/mountsctl is for x86_64; run ./build.sh (needs Rust)"
   elif ! "$here/bin/mountsctl" list >/dev/null 2>&1; then
@@ -190,40 +197,40 @@ check_noctalia() {
   else
     say ok helper "bin/mountsctl runs"
   fi
-  if ! have noctalia; then bad noctalia "not installed (needs v5)"; return; fi
-  if ! noctalia msg plugins source list >/dev/null 2>&1; then
-    bad noctalia "installed, but not running in this session"
+  if ! have pollen-msg; then bad pollen "not installed"; return; fi
+  if ! pollen-msg plugin-source-list >/dev/null 2>&1; then
+    bad pollen "installed, but not running in this session"
     return
   fi
   local line
   line="$(plugin_line)"
   case " $line " in
     *" enabled "*) say ok plugin "$line" ;;
-    "  ") bad plugin "Noctalia doesn't know $plugin yet" ;;
+    "  ") bad plugin "Pollen doesn't know $plugin yet" ;;
     *) bad plugin "$plugin is not enabled" ;;
   esac
   if [[ -e "$entry" ]]; then say ok "app entry" "Net Mounts is in your application list"
   else say optional "app entry" "not in your application list (./setup.sh --desktop)"; fi
 }
 
-install_noctalia() {
-  have noctalia && noctalia msg plugins source list >/dev/null 2>&1 || return 0
+install_pollen() {
+  have pollen-msg && pollen-msg plugin-source-list >/dev/null 2>&1 || return 0
   local line folder
   line="$(plugin_line)"
   [[ " $line " == *" enabled "* ]] && return 0   # enabling again would reload it
-  heading "Adding the plugin to Noctalia"
+  heading "Adding the plugin to Pollen"
   if [[ -z "$line" ]]; then
     # A source is a folder of plugins, so it is the folder this one is in.
     folder="$(dirname "$here")"
-    if [[ "$(basename "$folder")" != noctalia-plugins ]]; then
-      echo "  Noctalia loads a folder of plugins. Move this one there, then run setup.sh again:"
-      printf '    mkdir -p ~/.local/share/noctalia-plugins && mv %q ~/.local/share/noctalia-plugins/netmounts\n' "$here"
+    if [[ "$(basename "$folder")" != pollen-plugins ]]; then
+      echo "  Pollen loads a folder of plugins. Move this one there, then run setup.sh again:"
+      printf '    mkdir -p ~/.local/share/pollen-plugins && mv %q ~/.local/share/pollen-plugins/netmounts\n' "$here"
       return 1
     fi
-    run noctalia msg plugins source add netmounts path "$folder" || return 1
-    ((dry)) || sleep 2   # let Noctalia read the new source
+    run pollen-msg plugin-source-add netmounts path "$folder" || return 1
+    ((dry)) || sleep 2   # let Pollen read the new source
   fi
-  run noctalia msg plugins enable "$plugin"
+  run pollen-msg plugin-enable "$plugin"
 }
 
 # ── Application list ────────────────────────────────────────────────────────
@@ -252,7 +259,7 @@ if ((install)); then
   failed=0
   install_packages || failed=1
   install_keyring || failed=1
-  install_noctalia || failed=1
+  install_pollen || failed=1
   if [[ ! -e "$entry" ]]; then heading "Adding it to your application list"; add_entry || failed=1; fi
   if ((dry)); then heading "Dry run: nothing was changed."; exit 0; fi
   heading "Checking again"
@@ -260,7 +267,7 @@ if ((install)); then
   check_packages
 fi
 check_keyring
-check_noctalia
+check_pollen
 
 echo
 if ((problems)); then
@@ -272,6 +279,6 @@ if ((install && failed)); then
   echo "Net Mounts can run, but a step above failed."
   exit 1
 fi
-echo "Ready. Add the Net Mounts widget to your bar in Noctalia's Settings, or search the launcher for \"mounts\"."
+echo "Ready. Add the Net Mounts widget to your bar in Pollen's Settings, or search the launcher for \"mounts\"."
 if ((${#missing[@]})) && ! ((install)); then echo "For the optional items:  $0 --install"; fi
 exit 0

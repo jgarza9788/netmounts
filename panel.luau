@@ -1,4 +1,13 @@
 --!nonstrict
+local FONT_WEIGHTS = { normal = 400, medium = 500, semibold = 600, bold = 700 }
+-- Pollen takes one `font` table where Noctalia had fontSize and fontWeight.
+local function withFont(make, props, ...)
+    if props and (props.fontSize or props.fontWeight) then
+        props.font = { size = props.fontSize, weight = FONT_WEIGHTS[props.fontWeight] or tonumber(props.fontWeight) }
+        props.fontSize, props.fontWeight = nil, nil
+    end
+    return make(props, ...)
+end
 -- Net Mounts panel: the list of connections, the add/edit form and the log.
 -- It never runs mountsctl itself; see service.luau.
 
@@ -32,7 +41,7 @@ local render
 -- ── Small helpers ────────────────────────────────────────────────────────────
 
 local function trim(s)
-    return noctalia.string.trim(s or "")
+    return platform.string.trim(s or "")
 end
 
 local function connections()
@@ -40,12 +49,12 @@ local function connections()
 end
 
 local function say(text, isError)
-    toast = { text = text, isError = isError, untilMs = noctalia.nowMs() + 6000 }
+    toast = { text = text, isError = isError, untilMs = platform.nowMs() + 6000 }
     render()
 end
 
 local function isArmed(key)
-    return armed ~= nil and armed.key == key and noctalia.nowMs() < armed.untilMs
+    return armed ~= nil and armed.key == key and platform.nowMs() < armed.untilMs
 end
 
 -- True on the second click within 4 seconds.
@@ -54,7 +63,7 @@ local function confirm(key)
         armed = nil
         return true
     end
-    armed = { key = key, untilMs = noctalia.nowMs() + 4000 }
+    armed = { key = key, untilMs = platform.nowMs() + 4000 }
     render()
     return false
 end
@@ -62,7 +71,7 @@ end
 -- Every prop is always set: a button that takes the slot of a disabled one would
 -- otherwise stay disabled.
 local function button(props)
-    return ui.button({
+    return withFont(ui.button, {
         key = props.key,
         text = props.text,
         glyph = props.glyph,
@@ -80,7 +89,7 @@ local function label(text, size, color, extra)
     for key, value in extra or {} do
         props[key] = value
     end
-    return ui.label(props)
+    return withFont(ui.label, props)
 end
 
 -- ── Form ─────────────────────────────────────────────────────────────────────
@@ -90,7 +99,7 @@ local function noLogin(f)
 end
 
 local function fingerprint(f)
-    return noctalia.json.encode({
+    return platform.json.encode({
         f.name, f.protocol, f.host, f.port, f.user, f.domain, f.path, f.backend,
         tostring(f.guest), tostring(f.autostart), tostring(f.clearPassword), f.password,
     })
@@ -216,13 +225,13 @@ local function sendBody(action, body)
     if snap and (snap.saving or snap.testing) then
         return nil
     end
-    local runtime = noctalia.getenv("XDG_RUNTIME_DIR")
+    local runtime = platform.getenv("XDG_RUNTIME_DIR")
     if runtime == nil or runtime == "" then
         say("XDG_RUNTIME_DIR is not set, so there is no safe place to pass the password.", true)
         return nil
     end
     local file = `{runtime}/netmounts-req-{shared.nonce()}`
-    if not noctalia.writeFile(file, noctalia.json.encode(body)) then
+    if not platform.writeFile(file, platform.json.encode(body)) then
         say(`Can't write to {runtime}`, true)
         return nil
     end
@@ -899,7 +908,7 @@ local function logView()
             end }),
             label("Log", 16, nil, { fontWeight = "bold", flexGrow = 1 }),
             button({ key = "terminal", text = "Open in terminal", enabled = log.path ~= "", onClick = function()
-                noctalia.runInTerminal("less +G '" .. log.path:gsub("'", "'\\''") .. "'")
+                platform.runInTerminal("less +G '" .. log.path:gsub("'", "'\\''") .. "'")
             end }),
             button({ key = "clear", text = isArmed("clear") and "Clear the log?" or "Clear",
                 variant = isArmed("clear") and "destructive" or "outline", onClick = function()
@@ -954,13 +963,13 @@ end
 
 -- ── Lifecycle ────────────────────────────────────────────────────────────────
 
-noctalia.state.watch("nm.snapshot", function(encoded)
+platform.state.watch("nm.snapshot", function(encoded)
     snap = shared.decode(encoded) or snap
     render()
 end)
 
 local lastEvent = nil
-noctalia.state.watch("nm.event", function(encoded)
+platform.state.watch("nm.event", function(encoded)
     local e = shared.decode(encoded)
     if e == nil or e.n == lastEvent then
         return
@@ -1044,11 +1053,11 @@ end)
 
 local ticks = 0
 function update()
-    noctalia.setUpdateInterval(1000)
+    platform.setUpdateInterval(1000)
     if not isOpen then
         return
     end
-    local now = noctalia.nowMs()
+    local now = platform.nowMs()
     if (toast and now > toast.untilMs) or (armed and now > armed.untilMs) then
         toast = toast and now <= toast.untilMs and toast or nil
         armed = armed and now <= armed.untilMs and armed or nil
@@ -1063,7 +1072,7 @@ end
 -- Context: "log", "new", "edit <id>", or text to search the list for.
 function onOpen(context)
     isOpen = true
-    noctalia.state.set("nm.panel", "open")
+    platform.state.set("nm.panel", "open")
     snap = shared.snapshot() or snap
     toast, armed, focusSearch = nil, nil, 0
     shared.send("open_panel")
@@ -1090,7 +1099,7 @@ end
 
 function onClose()
     isOpen = false
-    noctalia.state.set("nm.panel", "closed")
+    platform.state.set("nm.panel", "closed")
     browse, check, trust = nil, nil, nil -- browse.body can hold a password
     if view ~= "log" then
         view = form and "form" or "list"

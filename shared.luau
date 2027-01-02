@@ -15,7 +15,7 @@ shared.GLYPH = "server-2"
 
 -- Every entry is its own VM, so a counter would collide: time plus a random part.
 function shared.nonce()
-    return `{noctalia.nowMs()}-{math.random(1, 1000000000)}`
+    return `{platform.nowMs()}-{math.random(1, 1000000000)}`
 end
 
 function shared.send(action, extra)
@@ -23,29 +23,29 @@ function shared.send(action, extra)
     for key, value in extra or {} do
         cmd[key] = value
     end
-    noctalia.state.set("nm.cmd", noctalia.json.encode(cmd))
+    platform.state.set("nm.cmd", platform.json.encode(cmd))
 end
 
 -- Show Net Mounts, as a window or as the panel. The window falls back to the panel by
 -- itself when GTK's Python bindings are missing.
 function shared.open(toggle)
-    if noctalia.getConfig("open_with") ~= "panel" then
-        noctalia.runAsync({ (noctalia.pluginDir() or ".") .. "/bin/netmounts-window" })
+    if platform.getConfig("open_with") ~= "panel" then
+        platform.runAsync({ (platform.pluginDir() or ".") .. "/bin/netmounts-window" })
     elseif toggle then
-        noctalia.togglePanel(shared.PANEL)
+        platform.togglePanel(shared.PANEL)
     else
         -- From the launcher, itself a panel: open ours by name rather than toggling.
-        noctalia.runAsync({ "noctalia", "msg", "panel-open", shared.PANEL })
+        platform.runAsync({ "pollen-msg", "panel-open", shared.PANEL })
     end
 end
 
 function shared.decode(encoded)
-    local value = type(encoded) == "string" and noctalia.json.decode(encoded) or nil
+    local value = type(encoded) == "string" and platform.json.decode(encoded) or nil
     return type(value) == "table" and value or nil
 end
 
 function shared.snapshot()
-    return shared.decode(noctalia.state.get("nm.snapshot"))
+    return shared.decode(platform.state.get("nm.snapshot"))
 end
 
 function shared.mountedCount(list)
