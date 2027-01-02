@@ -1,7 +1,9 @@
 # Net Mounts
 
-> **Also for [Pollen](https://github.com/noctalia-dev/pollen).** This branch is the Noctalia version; the Pollen version is on the
-> [`pollen` branch](https://github.com/jgarza9788/netmounts/tree/pollen). To install it there:
+> [!IMPORTANT]
+> **This Noctalia version is no longer being worked on.** Development continues on the version for
+> [Pollen](https://github.com/noctalia-dev/pollen), on the [`pollen` branch](https://github.com/jgarza9788/netmounts/tree/pollen).
+> To install it in Pollen, from [pollen-plugins](https://github.com/jgarza9788/pollen-plugins):
 >
 > ```sh
 > pollen-msg plugin-source-add jgarza git https://github.com/jgarza9788/pollen-plugins
