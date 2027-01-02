@@ -1,5 +1,13 @@
 # Net Mounts
 
+> **Also for [Pollen](https://github.com/noctalia-dev/pollen).** This branch is the Noctalia version; the Pollen version is on the
+> [`pollen` branch](https://github.com/jgarza9788/netmounts/tree/pollen). To install it there:
+>
+> ```sh
+> pollen-msg plugin-source-add jgarza git https://github.com/jgarza9788/pollen-plugins
+> pollen-msg plugin-enable jgarza/netmounts
+> ```
+
 Manage your network mounts (SMB, SFTP/SSH, NFS) from a window or a panel in
 [Noctalia](https://noctalia.dev). Save a connection once, then mount it with a click or when you log in. If it drops, it
 comes back by itself, and if it can't, Net Mounts tells you why. Passwords live in your keyring, never in a config file.
